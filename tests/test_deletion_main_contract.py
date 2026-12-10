@@ -75,6 +75,8 @@ class MainDeletionContractTests(unittest.IsolatedAsyncioTestCase):
                 assert main.TYPE_REMINDER_COOLDOWN_FILE.resolve().parent == state
                 assert main.bot.user is None and not main.bot.is_ready()
                 assert main.bot.intents.message_content
+                assert main.bot.intents.members and main.bot.intents.moderation
+                assert not main.bot.intents.presences
                 assert dotenv_loader.called
                 for operation in (connect, connect_ex, create_connection, getaddrinfo, run):
                     operation.assert_not_called()
@@ -146,6 +148,19 @@ class MainDeletionContractTests(unittest.IsolatedAsyncioTestCase):
         guild.fetch_member.reset_mock()
         self.assertIs(await namespace["_fetch_deletion_bot_member"](guild), member)
         guild.fetch_member.assert_not_awaited()
+
+    def test_default_publication_policy_and_route_shape(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {}, clear=True):
+            namespace, _ = construction()
+        service = namespace["DELETION_AUDIT"]
+        self.assertTrue(service.enabled and service.include_content)
+        self.assertTrue(service.registered_source_content and service.all_guild_channels)
+        self.assertEqual(service.private_full_sources, frozenset())
+        self.assertEqual(service.extra_sources, frozenset())
+        self.assertEqual(namespace["CHANNEL_TO_LOG"],
+                         {source: destination for destination, group in EXPECTED_ROUTES.items() for source in group})
+        self.assertEqual(len(namespace["LOG_ROUTES"]), 4)
 
     async def test_T16_all_four_original_destinations_and_sources_are_preserved(self):
         namespace, _client = construction()

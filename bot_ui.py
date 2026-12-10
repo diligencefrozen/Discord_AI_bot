@@ -170,6 +170,43 @@ async def _ephemeral(interaction: Any, content: str, **kwargs: Any) -> Any:
     return None
 
 
+async def admin_screen(interaction: Any, content: str, *, view=None, **kwargs):
+    """Replace only our bound ephemeral panel. Denials use a separate reply."""
+    if content and len(content) > 2000:
+        content = content[:1960] + "\n길이 제한으로 일부 내용을 생략했습니다."
+    msg = getattr(interaction, "message", None)
+    if not getattr(getattr(msg, "flags", None), "ephemeral", False):
+        return await _ephemeral(interaction, content, view=view, **kwargs)
+    previous = interaction.extras.get("admin_parent")
+    if previous:
+        if view is None:
+            view = discord.ui.View(timeout=120)
+        if not any(item.custom_id in ("admin:back", "admin:cancel") for item in view.children):
+            parent_text, parent_view = previous
+            back = discord.ui.Button(label="뒤로", custom_id="admin:back")
+            async def go_back(click):
+                if await parent_view.interaction_check(click):
+                    if parent_view.is_finished():
+                        await click.response.edit_message(content="관리 화면이 만료됐습니다. /관리에서 다시 시작해 주세요.", view=None)
+                        return
+                    refresh = getattr(parent_view, "refresh_panel", None)
+                    if refresh:
+                        click.extras.pop("admin_parent", None)
+                        await refresh(click)
+                        return
+                    await click.response.edit_message(content=parent_text, view=parent_view, allowed_mentions=_no_mentions())
+            back.callback = go_back
+            view.add_item(back)
+    if interaction.response.is_done():
+        return await interaction.edit_original_response(content=content, view=view, **kwargs)
+    return await interaction.response.edit_message(content=content, view=view, **kwargs)
+
+
+def remember_panel(interaction, view):
+    if getattr(getattr(getattr(interaction, "message", None), "flags", None), "ephemeral", False):
+        interaction.extras["admin_parent"] = (interaction.message.content, view)
+
+
 async def _admin_ui_error(interaction: Any, error: Exception) -> None:
     logging.warning("event=admin_component result=failed reason=callback_error exception_type=%s", type(error).__name__)
     await _ephemeral(interaction, "관리 화면을 처리하지 못했습니다. /관리에서 다시 시작해 주세요.")
@@ -337,7 +374,7 @@ class ModerationTestModal(_ModalBase):
 
     if DISCORD_AVAILABLE:
         content = discord.ui.TextInput(
-            label="탐지 테스트 문장",
+            label="금칙어 확인 문장",
             placeholder="검사할 문장을 입력하세요",
             max_length=2000,
             required=True,
@@ -346,7 +383,7 @@ class ModerationTestModal(_ModalBase):
     def __init__(self, test_service: Callable[..., Awaitable[Any]] | None = None,
                  *, actor_id: int | None = None, guild_id: int | None = None):
         if DISCORD_AVAILABLE:
-            super().__init__(title="금칙어 탐지 테스트")
+            super().__init__(title="금칙어 확인")
         else:
             super().__init__()
             self.content = discord.TextInput()
@@ -364,13 +401,13 @@ class ModerationTestModal(_ModalBase):
             await _ephemeral(interaction, "검사할 문장을 입력해 주세요.")
             return
         if self.test_service is None:
-            await _ephemeral(interaction, "탐지 테스트 기능이 준비되지 않았습니다.")
+            await _ephemeral(interaction, "금칙어 확인 기능이 준비되지 않았습니다.")
             return
         try:
             await self.test_service(interaction, content)
         except Exception as error:
             logging.warning("event=admin_action result=failed reason=service_error exception_type=%s", type(error).__name__)
-            await _ephemeral(interaction, "탐지 테스트를 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+            await _ephemeral(interaction, "금칙어 확인을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
     async def on_error(self, interaction: Any, error: Exception) -> None:
         await _admin_ui_error(interaction, error)
@@ -379,7 +416,7 @@ class ModerationTestModal(_ModalBase):
 class _IntroActions:
     """Shared callbacks for old message buttons and Components V2 notices."""
 
-    BUTTON_LABELS = ("💬 AI 질문", "🎨 그림 만들기", "🏆 내 성장", "🧭 전체 메뉴")
+    BUTTON_LABELS = ("AI 질문", "그림 만들기", "내 정보", "전체 메뉴")
     BUTTON_IDS = ("ui:question", "ui:image", "ui:growth", "ui:menu")
 
     def _configure_services(
@@ -479,13 +516,12 @@ class TypingIntroView(_IntroActions, _LayoutViewBase):
         super().__init__(timeout=None)
         self._configure_services(question_service, image_service, growth_service, menu_service)
         user_reference = _typing_user_reference(user)
-        self.text = f"**👀 {user_reference}님, 채팅을 작성 중이셨네요!**\n\n필요하시면 도리봇이 도와드릴게요."
+        self.text = f"{user_reference}님, 여기서 질문하거나 그림을 만들 수 있어요."
         buttons = self._intro_buttons()
         buttons[0].style = discord.ButtonStyle.primary
         self.add_item(_Container(
             _TextDisplay(self.text),
             _Separator(visible=True, spacing=discord.SeparatorSpacing.small),
-            _TextDisplay("**🐻 도리봇 · 빠른 실행**"),
             _ActionRow(*buttons[:2]),
             _Separator(visible=False, spacing=discord.SeparatorSpacing.large),
             _ActionRow(*buttons[2:]),
@@ -515,7 +551,7 @@ class FeatureMenuView(_ViewBase):
                 options=(
                     discord.SelectOption(label="AI 질문", value="question", emoji="💬"),
                     discord.SelectOption(label="그림 만들기", value="image", emoji="🎨"),
-                    discord.SelectOption(label="내 성장", value="growth", emoji="🏆"),
+                    discord.SelectOption(label="내 정보", value="growth", emoji="🏆"),
                 ),
             )
             select.callback = self._select_callback
@@ -544,15 +580,18 @@ class AdminPanelView(_ViewBase):
 
     def __init__(self, *, action_service: Callable[..., Awaitable[Any]] | None = None,
                  test_service: Callable[..., Awaitable[Any]] | None = None,
-                 actor_id: int | None = None, guild_id: int | None = None):
+                 actor_id: int | None = None, guild_id: int | None = None, section="home"):
         super().__init__(timeout=300)
         self.action_service = action_service
         self.test_service = test_service
         self.actor_id, self.guild_id = actor_id, guild_id
-        actions = (("👤 사용자 관리", "admin:members"), ("🔒 채널 관리", "admin:channel"),
-                   ("⚙️ 금칙어", "admin:rules"), ("🧪 탐지 테스트", "admin:test"),
-                   ("📋 관리 기록", "admin:logs"), ("⚙️ 운영 상태", "admin:settings"),
-                   ("🛡️ 수정 메시지 검열", "admin:edit-status"), ("🧪 삭제 로그 전송 테스트", "admin:deletion-test"))
+        actions = {
+            "home": (("멤버 관리", "admin:members"), ("채널 관리", "admin:channel"),
+                     ("자동 검열", "admin:moderation"), ("관리 기록", "admin:logs"), ("봇 설정", "admin:config")),
+            "moderation": (("등록 금칙어", "admin:rules"), ("금칙어 확인", "admin:test"), ("검열 상태", "admin:edit-status")),
+            "config": (("권한과 인사 채널", "admin:greetings"), ("고급 진단", "admin:advanced")),
+            "advanced": (("봇 상태", "admin:settings"), ("테스트 메시지 전송", "admin:deletion-test")),
+        }[section]
         if DISCORD_AVAILABLE:
             for index, (label, custom_id) in enumerate(actions):
                 button = discord.ui.Button(label=label, custom_id=custom_id, style=discord.ButtonStyle.secondary, row=index // 2)
@@ -578,6 +617,15 @@ class AdminPanelView(_ViewBase):
         if self.action_service is not None:
             data = getattr(interaction, "data", {}) or {}
             action_id = getattr(interaction, "custom_id", None) or data.get("custom_id")
+            remember_panel(interaction, self)
+            sections = {"admin:moderation": ("자동 검열", "moderation"), "admin:config": ("봇 설정", "config"),
+                        "admin:advanced": ("고급 진단", "advanced")}
+            if action_id in sections:
+                heading, section = sections[action_id]
+                await admin_screen(interaction, heading, view=AdminPanelView(
+                    action_service=self.action_service, test_service=self.test_service, actor_id=self.actor_id,
+                    guild_id=self.guild_id, section=section))
+                return
             if action_id == "admin:test" and self.test_service is not None:
                 await interaction.response.send_modal(ModerationTestModal(self.test_service, actor_id=self.actor_id or interaction.user.id,
                                                                           guild_id=self.guild_id or interaction.guild.id))
@@ -625,9 +673,9 @@ class ActiveRulesView(_ViewBase):
         if lines or not pages:
             pages.append("\n".join(lines) if lines else "활성 금칙어가 없습니다.")
         self.pages = tuple(pages)
-        self.previous_button = _Button(label="◀ 이전", custom_id="admin:rules:previous", style=discord.ButtonStyle.secondary)
-        self.next_button = _Button(label="다음 ▶", custom_id="admin:rules:next", style=discord.ButtonStyle.secondary)
-        self.test_button = _Button(label="🔎 탐지 테스트", custom_id="admin:test", style=discord.ButtonStyle.secondary)
+        self.previous_button = _Button(label="이전", custom_id="admin:rules:previous", style=discord.ButtonStyle.secondary)
+        self.next_button = _Button(label="다음", custom_id="admin:rules:next", style=discord.ButtonStyle.secondary)
+        self.test_button = _Button(label="금칙어 확인", custom_id="admin:test", style=discord.ButtonStyle.secondary)
         for button in (self.previous_button, self.next_button, self.test_button):
             button.callback = self._button_callback
             self.add_item(button)
@@ -635,8 +683,8 @@ class ActiveRulesView(_ViewBase):
 
     @property
     def content(self) -> str:
-        return (f"🛡️ 도리봇 파딱 · 금칙어 관리\n✅ 활성화된 금칙어: {len(self.roots)}개\n"
-                f"📄 {self.page_index + 1} / {len(self.pages)} 페이지\n\n{self.pages[self.page_index]}")
+        return (f"등록 금칙어 {len(self.roots)}개\n"
+                f"{self.page_index + 1} / {len(self.pages)} 페이지\n\n{self.pages[self.page_index]}")
 
     def _refresh_buttons(self) -> None:
         self.previous_button.disabled = self.page_index == 0
@@ -660,7 +708,7 @@ class ActiveRulesView(_ViewBase):
         action_id = getattr(interaction, "custom_id", None) or data.get("custom_id")
         if action_id == "admin:test":
             if self.test_service is None:
-                await _ephemeral(interaction, "탐지 테스트 기능이 준비되지 않았습니다.")
+                await _ephemeral(interaction, "금칙어 확인 기능이 준비되지 않았습니다.")
             else:
                 await interaction.response.send_modal(ModerationTestModal(self.test_service, actor_id=self.actor_id or interaction.user.id,
                                                                           guild_id=self.guild_id or interaction.guild.id))
@@ -685,7 +733,7 @@ async def send_active_rules_response(interaction: Any, roots: Iterable[str], *, 
         await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
         return
     view = ActiveRulesView(roots, test_service=test_service, actor_id=interaction.user.id, guild_id=interaction.guild.id)
-    await _ephemeral(interaction, view.content, view=view, allowed_mentions=_no_mentions())
+    await admin_screen(interaction, view.content, view=view, allowed_mentions=_no_mentions())
 
 
 async def admin_panel_response(interaction: Any, *, action_service: Callable[..., Awaitable[Any]] | None = None,
@@ -694,7 +742,7 @@ async def admin_panel_response(interaction: Any, *, action_service: Callable[...
     if log_admin_access(interaction, source="slash") is not None:
         await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
         return
-    await _ephemeral(interaction, "**🛡️ 도리봇 · 관리자 센터**\n지정된 파딱과 서버 소유자 전용 · 봇 대리 관리\n사용자·채널 관리, 검열 조회와 운영 진단을 선택하세요. 변경은 최종 확인 후 실행됩니다.",
+    await _ephemeral(interaction, "서버 관리",
                      view=AdminPanelView(action_service=action_service, test_service=test_service,
                                          actor_id=interaction.user.id, guild_id=interaction.guild.id),
                      allowed_mentions=_no_mentions())
@@ -741,7 +789,7 @@ def register_slash_commands(
             interaction, action_service=admin_service, test_service=admin_test_service
         )
 
-    callbacks = (("시작", "도리봇 기능을 시작합니다.", _start), ("질문", "AI에게 질문합니다. 답변은 이 채널에 공개됩니다.", _question), ("그림", "AI 그림을 만듭니다.", _image), ("내정보", "내 성장 정보를 봅니다.", _growth), ("관리", "도리봇 파딱 패널입니다.", _admin))
+    callbacks = (("시작", "도리봇 기능을 시작합니다.", _start), ("질문", "AI에게 질문합니다. 답변은 이 채널에 공개됩니다.", _question), ("그림", "AI 그림을 만듭니다.", _image), ("내정보", "오늘의 경험치와 업적을 봅니다.", _growth), ("관리", "서버 관리 메뉴를 엽니다.", _admin))
     # Validate all names before mutating the global tree. A failed earlier
     # registration can safely resume using this adapter's command objects,
     # while foreign commands must never be replaced or silently skipped.
