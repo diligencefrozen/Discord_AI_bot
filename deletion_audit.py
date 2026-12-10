@@ -22,7 +22,6 @@ from typing import Any, Callable, Iterable, Mapping
 import discord
 
 from moderation_audit import MessageAuditCache, MessageAuditSnapshot, capture_message_snapshot
-from deletion_attribution import DeletionAttribution, DeletionMatcher, UNKNOWN
 from moderation_delete import delete_message
 
 
@@ -30,10 +29,10 @@ LOGGER = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 REASON_LABELS = {
     "profanity": "자동 검열 · 금칙어", "link": "자동 검열 · 허용되지 않은 링크",
-    "link+profanity": "자동 검열 · 링크 및 금칙어", "blocked_media": "이미지 첨부 제한",
-    "spam": "도배", "admin_cleanup": "관리자 요청으로 메시지 정리",
-    "moderation": "봇 검열", "external": "사유 확인 불가",
-    "unknown": "사유 확인 불가",
+    "link+profanity": "자동 검열 · 링크 및 금칙어", "blocked_media": "자동 제한 · 차단된 미디어",
+    "spam": "스팸 방지 · 도배", "admin_cleanup": "관리자 패널 · 메시지 정리",
+    "moderation": "봇 검열", "external": "일반 삭제 · 삭제자 확인 불가",
+    "unknown": "확인 불가 · 봇 검열 여부 미확인",
 }
 
 
@@ -62,14 +61,14 @@ def _text(value: Any, limit: int = 1000) -> str:
 
 def _collection(blocks: list[str], total: int | None, available: bool, *, note: str = "") -> str:
     if not available:
-        return "상세 정보 확인 불가"
+        return "메타데이터 확보 불가"
     shown: list[str] = []
     for block in blocks:
         # Reserve space for counts, explicit omission and any policy note.
         if len("\n".join([*shown, block])) > 850 - len(note):
             break
         shown.append(block)
-    result = "\n".join(shown) or "상세 정보 확인 불가"
+    result = "\n".join(shown) or "메타데이터 확보 불가"
     if (total is not None and total > len(shown)) or len(blocks) > len(shown):
         result += f"\n{len(shown)}개 표시 / 전체 {total if total is not None else '미상'}개 · 나머지 표시 생략"
     if note:
@@ -108,35 +107,20 @@ def build_deletion_embed(snapshot: MessageAuditSnapshot, *, deleted_at: datetime
     author = _identity_reference(snapshot.author_id, "@", snapshot.author_name or "작성자 확인 불가")
     channel = _identity_reference(snapshot.channel_id, "#", snapshot.channel_name or "채널 확인 불가")
     reason_code = _code(snapshot.reason.code)
-    identities = [f"**작성자:** {author}"]
-    if include_content:
-        actor = snapshot.attribution
-        executor = _identity_reference(actor.executor_id, "@", "도리봇" if actor.status == "internal_success" else "확인 불가")
-        suffix = {"audit_match": " (감사 로그 확인)", "inferred": " (본인 삭제 추정)"}.get(actor.status, "")
-        identities.append(f"**삭제자:** {executor}{suffix}")
-        if actor.requested_by_id:
-            identities.append("**삭제 요청:** " + _identity_reference(actor.requested_by_id, "@", "확인 불가"))
-    identities.append(f"**채널:** {channel}")
-    embed = discord.Embed(title="메시지 삭제 기록", description="\n".join(identities), color=0xED4245)
+    embed = discord.Embed(title="메시지 삭제 기록", description=f"**User:** {author}\n**Channel:** {channel}", color=0xED4245)
     if not include_content:
         original = "원문 기록이 비활성화되어 있습니다."
     elif not snapshot.content_available:
-        original = "삭제된 내용을 확인할 수 없습니다."
+        original = "원문 확인 불가(캐시/스냅샷 없음 또는 최신 수정 원문 미수신)"
     elif snapshot.content:
         original = _text(snapshot.content, 960)
         if len(snapshot.content) > 960 or snapshot.original_length > len(snapshot.content):
             original += f"\n원문 {snapshot.original_length:,}자 · 일부 표시"
     elif snapshot.attachment_count or snapshot.sticker_count or snapshot.embed_count:
-        kinds = [{"image": "이미지", "gif": "움직이는 이미지", "video": "동영상"}.get(item.kind, "첨부파일")
-                 for item in snapshot.attachments]
-        if snapshot.sticker_count:
-            kinds.append("스티커")
-        if snapshot.embed_count:
-            kinds.append("임베드")
-        original = "·".join(dict.fromkeys(kinds or ["첨부파일"])) + " 첨부 메시지"
+        original = "본문 없음 · 첨부파일/스티커/임베드만 있는 메시지"
     else:
         original = "본문 없음 · 빈 메시지"
-    embed.add_field(name="삭제된 메시지", value=original[:1024], inline=False)
+    embed.add_field(name="Deleted Content", value=original[:1024], inline=False)
     detection = REASON_LABELS[reason_code]
     if snapshot.delete_origin == "bot":
         detection = "봇 직접 삭제 · " + detection
@@ -144,13 +128,15 @@ def build_deletion_embed(snapshot: MessageAuditSnapshot, *, deleted_at: datetime
         detection += "\n탐지 금칙어: " + _text(snapshot.reason.detected_root, 160)
     if include_content and snapshot.reason.detail:
         detection += "\n세부 사유: " + _text(snapshot.reason.detail, 600)
+    if reason_code in {"unknown", "external"}:
+        detection += "\n삭제한 사용자/운영진은 추정하지 않습니다."
     embed.add_field(name="삭제 사유", value=detection[:1024], inline=False)
 
     context = []
     if snapshot.trigger == "message_edit":
         context.append("수정 후 검열 · 삭제 직전 확인된 버전")
     elif snapshot.trigger == "history_scan":
-        context.append("정기 재점검")
+        context.append("정기 재점검 · 현재 확인된 버전의 위반 탐지")
     if context and snapshot.created_at is not None:
         context.append(f"작성 {snapshot.created_at.astimezone(KST):%Y-%m-%d %H:%M:%S} KST")
     if snapshot.edited_at is not None:
@@ -180,7 +166,7 @@ def build_deletion_embed(snapshot: MessageAuditSnapshot, *, deleted_at: datetime
             attachment_lines.append(
                 f"{_text(item.filename or '이름 미상', 90)} · {kind}\n"
                 f"{_text(item.content_type or 'MIME 미상', 60)} · {_size(item.size)}"
-                f"{dimensions}" + (" · 스포일러" if item.spoiler else "")
+                f"{dimensions}" + (" · 스포일러 예" if item.spoiler else "")
             )
         count = snapshot.attachment_count
         image_count = sum(item.kind in {"image", "gif"} for item in snapshot.attachments)
@@ -195,7 +181,7 @@ def build_deletion_embed(snapshot: MessageAuditSnapshot, *, deleted_at: datetime
             embed.add_field(name=f"임베드 · {snapshot.embed_count if snapshot.embed_count is not None else '미상'}개",
                             value=_collection(embeds, snapshot.embed_count, snapshot.embeds_available), inline=False)
         if snapshot.truncated_fields:
-            embed.add_field(name="확보 범위", value="길이 제한으로 일부 내용을 생략했습니다.", inline=False)
+            embed.add_field(name="확보 범위", value="일부 데이터는 안전한 메모리/표시 상한으로 생략되었습니다.", inline=False)
     embed.set_footer(text=(f"{_text(snapshot.guild_name or '서버 이름 확인 불가', 120)} | "
                            f"{deleted_at.astimezone(KST):%Y-%m-%d %H:%M:%S} KST"))
     # Field caps above normally stay below 6000; trim metadata from the end if
@@ -223,12 +209,12 @@ def build_metadata_deletion_embed(snapshot: MessageAuditSnapshot, *, deleted_at:
     if reason_code == "content_disabled":
         content_state = "원문 기록이 비활성화되어 있습니다."
     elif reason_code in {"snapshot_not_found", "snapshot_stale"}:
-        content_state = "삭제된 내용을 확인할 수 없습니다."
+        content_state = "원문 확인 불가(캐시/스냅샷 없음 또는 최신 수정 원문 미수신)"
     else:
         content_state = "원본 채널 공개 정책에 따라 생략 · 원문 비공개"
         if not snapshot.content_available:
-            content_state += "\n삭제된 내용을 확인할 수 없습니다."
-    embed.set_field_at(0, name="삭제된 메시지", value=content_state, inline=False)
+            content_state += "\n원문 확인 불가(캐시/스냅샷 없음)"
+    embed.set_field_at(0, name="Deleted Content", value=content_state, inline=False)
     counts = " · ".join(f"{label} {count}개"
                         for label, count in (("첨부파일", snapshot.attachment_count),
                                              ("스티커", snapshot.sticker_count), ("임베드", snapshot.embed_count)) if count)
@@ -252,7 +238,7 @@ def build_restricted_deletion_embed(*, deleted_at: datetime | None = None,
     explanation = ("원본 채널의 권한 정보를 확인하지 못해" if reason_code == "unknown_permissions" else
                    "원본 채널의 열람 범위가 공용 기록 채널보다 좁아")
     return discord.Embed(
-        title="메시지 삭제 기록 · 열람 범위 제한",
+        title="🗑️ 메시지 삭제 감지 · 열람 범위 제한",
         description=(
             f"**확인 시각** {deleted_at.astimezone(KST):%Y-%m-%d %H:%M:%S} KST\n"
             "이 서버에서 메시지 삭제가 감지되었습니다.\n"
@@ -614,9 +600,6 @@ class DeletionAuditService:
         # consent. Destination self-routes cannot opt themselves into auditing.
         self.private_full_sources = private_ids.intersection(self.routes).difference(self.routes.values())
         self.guild_resolver = guild_resolver
-        self.matcher = DeletionMatcher()
-        self._matching = set()
-        self.record_delivery = None
         # The gateway channel cache can be incomplete even for configured
         # destination IDs. A bounded REST fallback avoids silent lost logs.
         self.channel_fetcher = channel_fetcher
@@ -998,8 +981,9 @@ class DeletionAuditService:
                     return result("destination_bot_" + required)
         except Exception:
             return result("destination_permissions_unavailable")
-        embed = discord.Embed(title="삭제 기록 전송 테스트", description=(
-            "삭제 기록 채널에 보낸 테스트 메시지입니다.\n"
+        embed = discord.Embed(title="🧪 삭제 로그 전송 테스트", description=(
+            "기존 공용 기록 채널 전송 확인입니다.\n실제 사용자 원문·파일은 포함하지 않습니다.\n"
+            "실제 삭제 파이프라인은 별도 일반 삭제·자동 검열로 확인해야 합니다.\n"
             f"확인 시각: {self._observation_time().astimezone(KST):%Y-%m-%d %H:%M:%S} KST"), colour=0xED4245)
         try:
             await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -1137,8 +1121,7 @@ class DeletionAuditService:
                                                delete_origin="unknown")
 
     async def delete(self, message: Any, *, reason: str, matched_rule: str | None = None,
-                     detail: str | None = None, trigger: str = "message_new", edited_at: datetime | None = None,
-                     requested_by_id: int | None = None) -> bool:
+                     detail: str | None = None, trigger: str = "message_new", edited_at: datetime | None = None) -> bool:
         key = (getattr(getattr(message, "guild", None), "id", 0), getattr(message, "id", 0))
         for existing, deleted_at in list(self._deleted.items()):
             if self.clock() - deleted_at >= self.delivery_ttl:
@@ -1216,16 +1199,11 @@ class DeletionAuditService:
             while len(self._deleted) > self.delivery_limit:
                 self._deleted.popitem(last=False)
         if deleted and snapshot is not None:
-            executor = getattr(getattr(message.guild, "me", None), "id", None)
-            requester = requested_by_id if reason == "admin_cleanup" else None
-            snapshot = replace(snapshot, attribution=DeletionAttribution(
-                "moderator_via_bot" if requester else "bot_automated", "internal_success", executor, requester))
             self.cache.remember(snapshot)
             await self._publish(snapshot, deleted_at=(attempt.gateway_observed_at if attempt is not None else overflow_observed_at) or observed_at)
         return deleted
 
-    async def on_message_delete(self, message: Any, *, _observed_at: datetime | None = None,
-                                attribution: DeletionAttribution | None = None) -> None:
+    async def on_message_delete(self, message: Any, *, _observed_at: datetime | None = None) -> None:
         observed_at = _observed_at or self._observation_time()
         guild_id = getattr(getattr(message, "guild", None), "id", 0)
         channel_id = getattr(getattr(message, "channel", None), "id", 0)
@@ -1233,36 +1211,28 @@ class DeletionAuditService:
             return
         snapshot = self.cache.get(guild_id, getattr(message, "id", 0)) or self.remember(message)
         if snapshot is not None:
-            await self._confirmed(snapshot, observed_at=observed_at, attribution=attribution)
+            await self._confirmed(snapshot, observed_at=observed_at)
 
-    async def on_raw_message_delete(self, payload: Any, *, _observed_at: datetime | None = None,
-                                attribution: DeletionAttribution | None = None) -> None:
+    async def on_raw_message_delete(self, payload: Any, *, _observed_at: datetime | None = None) -> None:
         observed_at = _observed_at or self._observation_time()
         cached = getattr(payload, "cached_message", None)
         if cached is not None:
-            if (getattr(getattr(cached, "guild", None), "id", None) != payload.guild_id
-                    or getattr(getattr(cached, "channel", None), "id", None) != payload.channel_id
-                    or cached.id != payload.message_id):
-                return
-            await self.on_message_delete(cached, _observed_at=observed_at, attribution=attribution)
+            await self.on_message_delete(cached, _observed_at=observed_at)
             return
         guild_id, channel_id = getattr(payload, "guild_id", 0), getattr(payload, "channel_id", 0)
         message_id = getattr(payload, "message_id", 0)
         if not message_id or not self._admit(guild_id, channel_id, message_id, deletion=True):
             return
         snapshot = self.cache.get(guild_id, message_id)
-        if snapshot and snapshot.channel_id != channel_id:
-            return
         if snapshot is None:
             self._event(guild_id, message_id, channel_id, result="observed", reason="snapshot_not_found", stage="snapshot")
             snapshot = capture_message_snapshot(SimpleNamespace(
                 id=message_id, guild=SimpleNamespace(id=guild_id, name=""),
                 channel=SimpleNamespace(id=channel_id, name=""),
             ))
-        await self._confirmed(snapshot, observed_at=observed_at, attribution=attribution)
+        await self._confirmed(snapshot, observed_at=observed_at)
 
-    async def _confirmed(self, snapshot: MessageAuditSnapshot, *, observed_at: datetime,
-                         attribution: DeletionAttribution | None = None) -> None:
+    async def _confirmed(self, snapshot: MessageAuditSnapshot, *, observed_at: datetime) -> None:
         attempt = self._attempts.get((snapshot.guild_id, snapshot.message_id))
         if attempt is not None:
             # Do not wait: callbacks can arrive inside the pending HTTP await.
@@ -1277,26 +1247,7 @@ class DeletionAuditService:
             return
         if not snapshot.reason.code and snapshot.content_available:
             snapshot = replace(snapshot, reason=replace(snapshot.reason, code="external"), delete_origin="external")
-        if (key in self._matching or key in self._inflight or
-                (key in self._delivered and self.clock() - self._delivered[key] < self.delivery_ttl)):
-            self._event(*key, snapshot.channel_id, result="skipped", reason="duplicate", stage="deduplicate")
-            return
-        if len(self._matching) >= self.pending_limit:
-            self._stat(key[0])["dropped"] += 1
-            self._event(*key, snapshot.channel_id, result="skipped", reason="burst_limit", stage="queue")
-            return
-        self._matching.add(key)
-        try:
-            if attribution is None and self.guild_resolver and snapshot.attribution == UNKNOWN:
-                guild = self.guild_resolver(snapshot.guild_id)
-                if getattr(guild, "id", None) == snapshot.guild_id:
-                    attribution = await self.matcher.match(guild, snapshot.channel_id, snapshot.author_id,
-                                                           (snapshot.message_id,), observed_at)
-            if attribution is not None and snapshot.attribution == UNKNOWN:
-                snapshot = replace(snapshot, attribution=attribution)
-            await self._publish(snapshot, deleted_at=observed_at)
-        finally:
-            self._matching.discard(key)
+        await self._publish(snapshot, deleted_at=observed_at)
 
     def _retry_delay(self, error: Exception, attempt: int) -> float | None:
         status = getattr(error, "status", None)
@@ -1395,12 +1346,7 @@ class DeletionAuditService:
                 if attempt:
                     channel, embed, outcome, reason = await self._prepare_publication(
                         snapshot, deleted_at=deleted_at, destination_id=destination_id)
-                card = await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-                if self.record_delivery:
-                    try:
-                        await self.record_delivery(snapshot, outcome, channel.id, card.id, deleted_at)
-                    except Exception:
-                        LOGGER.warning("event=management_store result=delivery_record_failed")
+                await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                 return outcome, reason
             except Exception as error:
                 if getattr(error, "status", None) == 429:
@@ -1418,12 +1364,6 @@ class DeletionAuditService:
         guild_id, channel_id = getattr(payload, "guild_id", 0), getattr(payload, "channel_id", 0)
         if not self._routed(guild_id, channel_id):
             return
-        ids = frozenset(payload.message_ids)
-        attribution = UNKNOWN
-        if self.guild_resolver and 1 <= len(ids) <= 100:
-            guild = self.guild_resolver(guild_id)
-            if getattr(guild, "id", None) == guild_id:
-                attribution = await self.matcher.match(guild, channel_id, None, ids, observed_at, bulk=True)
         cached = {message.id: message for message in (getattr(payload, "cached_messages", None) or ())}
         # Discord bulk payloads contain at most 100 IDs. Process bounded batches
         # even for a malformed/test payload, without allocating unbounded tasks.
@@ -1431,7 +1371,7 @@ class DeletionAuditService:
         for message_id in getattr(payload, "message_ids", ()):
             batch.append(self.on_raw_message_delete(SimpleNamespace(
                 guild_id=guild_id, channel_id=channel_id, message_id=message_id,
-                cached_message=cached.get(message_id)), _observed_at=observed_at, attribution=attribution))
+                cached_message=cached.get(message_id)), _observed_at=observed_at))
             if len(batch) == 20:
                 await asyncio.gather(*batch)
                 batch.clear()

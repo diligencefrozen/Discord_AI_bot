@@ -54,9 +54,10 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(view.is_persistent())
         self.assertEqual(len(view.children), 1)
         container = view.children[0]
-        self.assertEqual(len(container.children), 5)
-        text, divider, first, spacer, second = container.children
-        self.assertEqual(text.content, "<@42>님, 여기서 질문하거나 그림을 만들 수 있어요.")
+        self.assertEqual(len(container.children), 6)
+        text, divider, heading, first, spacer, second = container.children
+        self.assertEqual(text.content, "**👀 <@42>님, 채팅을 작성 중이셨네요!**\n\n필요하시면 도리봇이 도와드릴게요.")
+        self.assertEqual(heading.content, "**🐻 도리봇 · 빠른 실행**")
         self.assertTrue(divider.visible)
         self.assertEqual(divider.spacing, bot_ui.discord.SeparatorSpacing.small)
         self.assertFalse(spacer.visible)
@@ -75,8 +76,8 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
             components = view.to_components()
             self.assertEqual(len(components), 1)
             self.assertEqual(components[0]["type"], 17)
-            self.assertEqual([item["type"] for item in components[0]["components"]], [10, 14, 1, 14, 1])
-            self.assertEqual([len(components[0]["components"][index]["components"]) for index in (2, 4)], [2, 2])
+            self.assertEqual([item["type"] for item in components[0]["components"]], [10, 14, 10, 1, 14, 1])
+            self.assertEqual([len(components[0]["components"][index]["components"]) for index in (3, 5)], [2, 2])
             self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
 
     async def test_typing_buttons_execute_each_original_callback(self):
@@ -84,7 +85,7 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         view = bot_ui.TypingIntroView(question_service=question, image_service=image,
                                      growth_service=growth, menu_service=menu)
         children = view.children[0].children
-        buttons = [*children[2].children, *children[4].children]
+        buttons = [*children[3].children, *children[5].children]
         target = interaction()
         await buttons[0].callback(target)
         self.assertIs(target.response.send_modal.call_args.args[0].question_service, question)
@@ -215,9 +216,10 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         await bot_ui.admin_panel_response(target)
         args = target.response.send_message.call_args
         self.assertTrue(args.kwargs["ephemeral"])
-        self.assertEqual("서버 관리", args.args[0])
+        self.assertIn("파딱", args.args[0])
         self.assertEqual([button.custom_id for button in args.kwargs["view"].children],
-                         ["admin:members", "admin:channel", "admin:moderation", "admin:logs", "admin:config"])
+                         ["admin:members", "admin:channel", "admin:rules", "admin:test", "admin:logs", "admin:settings",
+                          "admin:edit-status", "admin:deletion-test"])
 
     async def test_new_admin_diagnostics_are_bound_private_callbacks(self):
         os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)
@@ -241,7 +243,7 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
                 user = SimpleNamespace(id=user_id, display_name=name, mention="@everyone <@123> <@&456>")
                 payload = bot_ui.typing_intro_payload(user)
                 self.assertEqual(payload["view"].text,
-                                 f"<@{user_id}>님, 여기서 질문하거나 그림을 만들 수 있어요.")
+                                 f"**👀 <@{user_id}>님, 채팅을 작성 중이셨네요!**\n\n필요하시면 도리봇이 도와드릴게요.")
                 for field in ("users", "roles", "everyone", "replied_user"):
                     self.assertFalse(getattr(payload["allowed_mentions"], field))
                 if bot_ui.DISCORD_AVAILABLE:
@@ -256,9 +258,9 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
                 user = SimpleNamespace(display_name=name, mention="@everyone <@123>")
                 payload = bot_ui.typing_intro_payload(user)
                 text = payload["view"].text
-                self.assertTrue(text.split("님,", 1)[0])
-                self.assertIn("님, 여기서 질문하거나 그림을 만들 수 있어요.", text)
-                self.assertEqual(len(text.splitlines()), 1)
+                self.assertTrue(text.startswith("**👀 "))
+                self.assertIn("님, 채팅을 작성 중이셨네요!**", text)
+                self.assertEqual(len(text.splitlines()), 3)
                 self.assertNotRegex(text, r"<@[!&]?[0-9]+>")
                 self.assertNotIn("@everyone", text)
                 self.assertNotIn("@here", text)
@@ -274,8 +276,8 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
     async def test_typing_name_fallback_never_uses_the_mention_property(self):
         for user in (None, SimpleNamespace(mention="@everyone"),
                      SimpleNamespace(display_name="\x00\u202e"), SimpleNamespace(display_name=123)):
-            self.assertIn("사용자님", bot_ui.TypingIntroView(user).text)
-        self.assertIn("account님", bot_ui.TypingIntroView(SimpleNamespace(name="account")).text)
+            self.assertIn("👀 사용자님", bot_ui.TypingIntroView(user).text)
+        self.assertIn("👀 account님", bot_ui.TypingIntroView(SimpleNamespace(name="account")).text)
 
     async def test_typing_profile_reference_rejects_malformed_ids(self):
         for invalid_id in (None, True, False, 0, -1, 2**64, 42.0, "42", "42> @everyone <@123"):
@@ -352,8 +354,8 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         view = bot_ui.ActiveRulesView(reversed(roots), page_size=20)
         self.assertEqual(len(view.roots), 69)
         self.assertEqual(len(view.pages), 4)
-        self.assertIn("등록 금칙어 69개", view.content)
-        self.assertIn("1 / 4 페이지", view.content)
+        self.assertIn("✅ 활성화된 금칙어: 69개", view.content)
+        self.assertIn("📄 1 / 4 페이지", view.content)
         displayed = [line.removeprefix("• ") for page in view.pages for line in page.splitlines()]
         self.assertEqual(set(displayed), set(roots))
         self.assertEqual(len(displayed), len(set(roots)))
@@ -375,7 +377,7 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         target = interaction(action="admin:rules:next")
         await view._button_callback(target)
         self.assertEqual(view.page_index, 1)
-        self.assertIn("2 / 3 페이지", target.response.edit_message.call_args.kwargs["content"])
+        self.assertIn("📄 2 / 3 페이지", target.response.edit_message.call_args.kwargs["content"])
         await view._button_callback(target)
         self.assertEqual(view.page_index, 2)
         self.assertTrue(view.next_button.disabled)
@@ -445,7 +447,7 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
             args = target.response.send_message.call_args
             self.assertNotIn("view", args.kwargs)
             self.assertTrue(args.kwargs["ephemeral"])
-            self.assertEqual(bot_ui.UNAUTHORIZED_ADMIN_MESSAGE, args.args[0])
+            self.assertIn("파딱", args.args[0])
             self.assertNotIn("secret policy", args.args[0])
 
     async def test_empty_active_rules_has_one_safe_page(self):
@@ -464,9 +466,9 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         payload = module.typing_intro_payload(SimpleNamespace(mention="<@42>", id=42))
         self.assertEqual(set(payload), {"view", "allowed_mentions"})
         children = payload["view"].children[0].children
-        self.assertEqual(len(children), 5)
+        self.assertEqual(len(children), 6)
         self.assertTrue(children[1].visible)
-        self.assertFalse(children[3].visible)
+        self.assertFalse(children[4].visible)
         self.assertIn("<@42>", children[0].content)
         self.assertTrue(payload["view"].is_persistent())
         self.assertFalse(payload["allowed_mentions"].users)

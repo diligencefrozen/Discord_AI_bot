@@ -155,15 +155,15 @@ class GeminiRateLimiter:
                 daily_count = len(self._daily_requests)
             if daily_count >= self.config.requests_per_day:
                 raise GeminiProviderError(
-                    "daily_limit", "오늘 질문 한도를 다 썼어요. 내일 다시 시도해 주세요."
+                    "daily_limit", "AI 질문의 오늘 무료 요청 한도에 도달했어요. 나중에 다시 이용해 주세요."
                 )
             if len(self._minute_requests) >= self.config.requests_per_minute:
                 raise GeminiProviderError(
-                    "minute_limit", "질문이 몰렸어요. 잠시 후 다시 시도해 주세요."
+                    "minute_limit", "AI 질문의 분당 무료 요청 한도에 도달했어요. 잠시 후 다시 이용해 주세요."
                 )
             if user_id is not None and user_id in self._users:
                 raise GeminiProviderError(
-                    "user_cooldown", "잠시 후에 다시 질문해 주세요."
+                    "user_cooldown", "질문을 너무 빠르게 보내고 있어요. 잠시 후 다시 질문해 주세요."
                 )
             # A failed upstream request may also count towards its quota.
             # Reserve once before sending; do not refund or automatically retry.
@@ -178,7 +178,7 @@ def _gemini_text(payload: Mapping[str, Any]) -> str:
     feedback = payload.get("promptFeedback")
     if isinstance(feedback, Mapping) and feedback.get("blockReason"):
         raise GeminiProviderError(
-            "blocked", "안전 정책에 따라 답변이 차단됐어요. 질문을 바꿔 주세요."
+            "blocked", "Gemini 안전 정책으로 답변이 차단되었어요. 질문을 바꿔 주세요."
         )
     candidates = payload.get("candidates")
     if isinstance(candidates, list):
@@ -188,7 +188,7 @@ def _gemini_text(payload: Mapping[str, Any]) -> str:
             reason = candidate.get("finishReason")
             if reason and reason not in ("STOP", "MAX_TOKENS"):
                 raise GeminiProviderError(
-                    "blocked", "안전 정책에 따라 답변이 차단됐어요. 질문을 바꿔 주세요."
+                    "blocked", "Gemini 안전 정책으로 답변이 차단되었어요. 질문을 바꿔 주세요."
                 )
             content = candidate.get("content")
             parts = content.get("parts") if isinstance(content, Mapping) else None
@@ -201,7 +201,7 @@ def _gemini_text(payload: Mapping[str, Any]) -> str:
                 if text:
                     return text
     raise GeminiProviderError(
-        "empty", "답변이 비어 있어요. 질문을 바꿔 다시 시도해 주세요."
+        "empty", "Gemini가 답변을 반환하지 않았어요. 질문을 바꿔 다시 이용해 주세요."
     )
 
 
@@ -310,7 +310,7 @@ async def generate_gemini_text(
         except httpx.TimeoutException as error:
             timeout_phase = _gemini_timeout_phase(error)
             raise GeminiProviderError(
-                "timeout", "답변이 늦어지고 있어요. 잠시 후 다시 질문해 주세요."
+                "timeout", "Gemini 응답 시간이 초과되었어요. 잠시 후 다시 이용해 주세요."
             ) from None
         except httpx.HTTPError:
             raise GeminiProviderError(
@@ -324,7 +324,7 @@ async def generate_gemini_text(
             )
         if status == 404:
             raise GeminiProviderError(
-                "model_unavailable", "지금은 질문 기능을 쓸 수 없어요. 운영자에게 알려 주세요."
+                "model_unavailable", "선택한 Gemini 모델을 사용할 수 없어요. 운영자가 모델 접근 권한을 확인해 주세요."
             )
         if status == 429:
             raise GeminiProviderError(

@@ -82,7 +82,7 @@ def embed_field(embed, needle):
     if needle in ("탐지", "탐지 정보", "탐지 사유"):
         needle = "삭제 사유"
     elif needle == "원문":
-        needle = "삭제된 메시지"
+        needle = "Deleted Content"
     return next(item.value for item in embed.fields if needle in item.name)
 
 
@@ -113,7 +113,7 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         kwargs = self.destination.send.call_args.kwargs
         embed = kwargs["embed"]
         self.assertEqual(embed_field(embed, "원문"), "공개 원문 😀")
-        self.assertEqual(embed.description, f"**작성자:** <@50>\n**삭제자:** 확인 불가\n**채널:** <#{self.source.id}>")
+        self.assertEqual(embed.description, f"**User:** <@50>\n**Channel:** <#{self.source.id}>")
         self.assertNotIn("작성자 ID", embed.footer.text)
         self.assertNotIn("채널 ID", embed.footer.text)
         self.assertIn("KST", embed.footer.text)
@@ -265,10 +265,10 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.service.on_raw_message_delete(raw(self.source))
         self.destination.send.assert_awaited_once()
         embed = self.destination.send.call_args.kwargs["embed"]
-        self.assertIn("삭제된 내용을 확인할 수 없습니다.", embed_field(embed, "원문"))
+        self.assertIn("원문 확인 불가", embed_field(embed, "원문"))
         self.assertNotIn("공개 원문", str(embed.to_dict()))
         self.assertNotIn("작성자 (ID: 50)", str(embed.to_dict()))
-        self.assertEqual(embed.description, "**작성자:** 작성자 확인 불가\n**삭제자:** 확인 불가\n**채널:** <#11>")
+        self.assertEqual(embed.description, "**User:** 작성자 확인 불가\n**Channel:** <#11>")
         self.assertNotIn("메시지 ID", str(embed.to_dict()))
         self.assert_counts(metadata=1)
 
@@ -277,8 +277,8 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         target.attachments = [SimpleNamespace(id=1, filename="photo.png", content_type="image/png", size=100)]
         await self.service.on_message_delete(target)
         embed = self.destination.send.call_args.kwargs["embed"]
-        self.assertIn("이미지 첨부 메시지", embed_field(embed, "원문"))
-        self.assertNotIn("삭제된 내용을 확인할 수 없습니다.", embed_field(embed, "원문"))
+        self.assertIn("본문 없음", embed_field(embed, "원문"))
+        self.assertNotIn("원문 확인 불가", embed_field(embed, "원문"))
         self.assertIn("photo.png", embed_field(embed, "첨부"))
         self.assert_counts(full=1)
 
@@ -295,7 +295,7 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         rendered = str([call.kwargs["embed"].to_dict() for call in self.destination.send.call_args_list])
         self.assertIn("cached bulk", rendered)
         self.assertIn("snapshot bulk", rendered)
-        self.assertIn("삭제된 내용을 확인할 수 없습니다.", rendered)
+        self.assertIn("원문 확인 불가", rendered)
         self.assert_counts(full=2, metadata=1)
 
     async def test_t14_destination_gateway_cache_miss_rest_recovers_full_delivery(self):
@@ -346,7 +346,7 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.service = self.new_service(channel_fetcher=fetcher)
         await self.service.on_raw_message_delete(raw(new_source))
         self.destination.send.assert_awaited_once()
-        self.assertIn("삭제된 내용을 확인할 수 없습니다.", embed_field(self.destination.send.call_args.kwargs["embed"], "원문"))
+        self.assertIn("원문 확인 불가", embed_field(self.destination.send.call_args.kwargs["embed"], "원문"))
         self.assert_counts(metadata=1)
 
     async def test_disabled_content_never_counts_as_full_audit_success(self):
@@ -559,7 +559,7 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         for unsafe in ("@everyone", "```", "https://evil.test", "**fake**"):
             self.assertNotIn(unsafe, rendered)
         self.assertNotIn("<@50>", embed_field(embed, "원문"))
-        self.assertEqual(embed.description, "**작성자:** <@50>\n**삭제자:** 확인 불가\n**채널:** <#11>")
+        self.assertEqual(embed.description, "**User:** <@50>\n**Channel:** <#11>")
         self.assertIn("일부 표시", embed_field(embed, "원문"))
         self.assertEqual(kwargs["allowed_mentions"].to_dict()["parse"], [])
         self.assert_counts(full=1)

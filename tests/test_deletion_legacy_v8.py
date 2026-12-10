@@ -137,7 +137,7 @@ class LegacyDeletionV8Tests(unittest.IsolatedAsyncioTestCase):
     async def test_T08_raw_without_snapshot_preserves_channel_link_not_invented_author(self):
         await self.service.on_raw_message_delete(raw(self.source))
         self.assert_base(known_author=False)
-        self.assertIn("삭제된 내용을 확인할 수 없습니다.", self.rendered())
+        self.assertIn("원문 확인 불가", self.rendered())
         self.assertNotIn("Apple Watch", self.rendered())
         self.assertEqual(self.service.diagnostics(1)["sent_metadata_only"], 1)
 
@@ -158,7 +158,7 @@ class LegacyDeletionV8Tests(unittest.IsolatedAsyncioTestCase):
                 del target.content
                 await self.service.delete(target, reason="profanity", matched_rule="시발")
                 self.assert_base()
-                self.assertIn("삭제된 내용을 확인할 수 없습니다.", self.rendered())
+                self.assertIn("원문 확인 불가", self.rendered())
                 self.assertIn("PRIVATE-FILE.png", self.rendered())
                 self.assertIn("시발", self.rendered())
                 state = self.service.diagnostics(1)

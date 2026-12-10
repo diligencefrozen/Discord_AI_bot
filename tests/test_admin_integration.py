@@ -22,7 +22,7 @@ def adapters():
         "log_admin_access": bot_ui.log_admin_access,
         "_interaction_send": AsyncMock(), "send_active_rules_response": AsyncMock(),
         "_interaction_defer": AsyncMock(),
-        "SPAM_ENABLED": True, "BLOCK_MEDIA_USER_IDS": set(), "active_bad_roots": lambda: ("rule",), "find_badroot": lambda value: None,
+        "active_bad_roots": lambda: ("rule",), "find_badroot": lambda value: None,
         "handle_admin_action": AsyncMock(return_value=True),
         "XP_DATA_FILE": Path(__file__),
         "bot": SimpleNamespace(tree=SimpleNamespace(get_commands=lambda: [1] * 5)),
@@ -121,7 +121,7 @@ class AdminAdapterTests(unittest.IsolatedAsyncioTestCase):
         await ns["_admin_action_service"](target(), "admin:deletion-test")
         ns["_interaction_defer"].assert_awaited_once()
         ns["DELETION_AUDIT"].send_test.assert_awaited_once()
-        self.assertIn("실제 삭제 기록은 메시지를 삭제한 뒤 확인", ns["_interaction_send"].call_args.args[1])
+        self.assertIn("실제 공개 메시지의 삭제·검열 상세 기록은 별도 확인", ns["_interaction_send"].call_args.args[1])
         ns["DELETION_AUDIT"].refresh_diagnostics.assert_not_awaited()
         ns["handle_admin_action"].assert_not_awaited()
         for action in ("admin:edit-status", "admin:deletion-test"):

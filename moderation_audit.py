@@ -9,7 +9,6 @@ verify that destination readers can also read the source channel.
 from __future__ import annotations
 
 from collections import OrderedDict
-from deletion_attribution import DeletionAttribution, UNKNOWN
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import islice
@@ -131,8 +130,6 @@ class MessageAuditSnapshot:
     _limits: SnapshotLimits = field(default_factory=SnapshotLimits, compare=False)
     trigger: str = "message_new"
     edited_at: datetime | None = None
-
-    attribution: DeletionAttribution = UNKNOWN
 
     @property
     def reason_code(self) -> str:
