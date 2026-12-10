@@ -36,7 +36,7 @@ def context(actor_id=10):
                                                     member(99, 100), member(20, 10), member(30, 80))
     members = {item.id: item for item in (owner, special, second, bot, target, outsider)}
     guild.me = bot
-    guild.default_role = SimpleNamespace(id=guild.id, guild_permissions=discord.Permissions(send_messages=True))
+    guild.default_role = SimpleNamespace(id=guild.id)
     guild.get_member = lambda member_id: members.get(member_id)
 
     async def fetch(member_id):
@@ -104,7 +104,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("실패/이미 삭제 1개", text)
         self.assertEqual(deleted.await_count, 2)
         self.assertEqual([call.args[0].id for call in deleted.call_args_list], [2, 4])
-        self.assertTrue(all(call.kwargs == {"reason": "admin_cleanup", "requested_by_id": self.interaction.user.id} for call in deleted.call_args_list))
+        self.assertTrue(all(call.kwargs == {"reason": "admin_cleanup"} for call in deleted.call_args_list))
         self.interaction.channel.purge.assert_not_awaited()
         self.assertEqual(self.service.audit[-1]["result"], "partial_failure")
 
@@ -193,7 +193,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bot_native_permission_and_protected_target_checks_cover_each_exposed_action(self):
         for action, permission in admin.PERMISSIONS.items():
-            if action in ("cleanup", "slowmode", "lock", "unlock", "restore", "warn"):
+            if action in ("cleanup", "slowmode", "lock", "unlock", "warn"):
                 continue
             value = 5 if action == "timeout" else "별명" if action == "nickname" else None
             setattr(self.members[99].guild_permissions, permission, False)
@@ -255,8 +255,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nickname_before_after_validation_and_no_global_username_edits(self):
         request = await self.request("nickname", value="새 별명")
-        self.assertIn("변경 전 닉네임: 기존 별명", request.preview)
-        self.assertIn("변경 후 닉네임: 새 별명", request.preview)
+        self.assertIn("변경 전 서버 별명: 기존 별명", request.preview)
+        self.assertIn("변경 후 서버 별명: 새 별명", request.preview)
         await self.service.execute(self.interaction, request)
         self.target.edit.assert_awaited_once_with(nick="새 별명", reason="Doribot nickname; actor=10")
         for value in ("", "가" * 33):
@@ -450,10 +450,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cleanup_only_hidden_at_select_boundary_and_preserved_modal_and_service_still_run(self):
         view = admin.AdminMemberActionsView(self.interaction, self.service, 20)
-        self.assertEqual([button.custom_id for button in view.children],
-                         ["admin:member:" + action for action in
-                          ("warn", "timeout", "untimeout", "nickname", "reset_nickname", "kick", "ban")]
-                         + ["admin:member-warnings"])
+        self.assertEqual([option.value for option in view.children[0].options],
+                         ["timeout", "untimeout", "nickname", "reset_nickname", "ban", "kick", "warn"])
         self.assertIn("cleanup", admin.ACTION_LABELS)
         self.assertEqual(admin.PERMISSIONS["cleanup"], "manage_messages")
         self.interaction.data = {"values": ["cleanup"]}
@@ -552,7 +550,9 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         for action, after in (("lock", False), ("unlock", None)):
             with self.subTest(action=action):
                 request = await self.request(action, target_id=None)
-                self.assertIn("별도 채팅 권한" if action == "lock" else "기본 권한", request.preview)
+                self.assertIn("허용(True)", request.preview)
+                self.assertIn("역할의 명시적 쓰기 허용", request.preview)
+                self.assertIn("상속", request.preview)
                 await self.service.execute(self.interaction, request)
                 call = channel.set_permissions.call_args
                 self.assertIs(call.args[0], self.interaction.guild.default_role)

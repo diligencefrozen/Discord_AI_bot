@@ -31,7 +31,7 @@ FUNCTIONS = {
     "_new_daily_xp", "_migrate_xp_record", "calculate_xp_progression", "reset_daily_xp",
     "add_xp", "get_user_xp", "get_available_rewards", "claim_reward", "_announce_vip_winner",
     "_legacy_exemption_state", "_lookup_legacy_exemption", "_consume_legacy_exemption",
-    "on_message", "_growth_embed", "_achievement_reward", "achievement_detail_command",
+    "on_message", "_growth_embed",
 }
 
 
@@ -341,47 +341,6 @@ class XPDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     channel=SimpleNamespace(id=1, send=AsyncMock()), attachments=[], mentions=[], reference=None)
                 await ns["on_message"](message)
                 ns["add_xp"].assert_not_called()
-
-    async def test_achievement_card_preserves_minutes_and_discord_limits(self):
-        ns, _ = services()
-        ctx = SimpleNamespace(author=SimpleNamespace(id=42), reply=AsyncMock())
-        await ns["achievement_detail_command"](ctx)
-        embed = ctx.reply.call_args.kwargs["embed"]
-        self.assertLessEqual(len(embed), 6000)
-        self.assertTrue(all(len(field.value) <= 1024 for field in embed.fields))
-        rendered = "\n".join(field.value for field in embed.fields)
-        self.assertIn("1시간 30분", rendered)
-        self.assertNotIn("�", rendered)
-        for item in ns["ACHIEVEMENTS"].values():
-            self.assertIn(item["name"], rendered)
-
-    async def test_level_notice_only_lists_successful_new_rewards(self):
-        for success in (True, False):
-            ns, clock = services()
-            award(ns, clock, 3)
-            ns.update({
-                "bot": SimpleNamespace(user=None, all_commands={}, process_commands=AsyncMock()),
-                "_observe_typing_message": Mock(), "_typing_message_fallback": Mock(),
-                "_plain_admin_message_hint": AsyncMock(return_value=False),
-                "_moderate_message_content": AsyncMock(return_value=True),
-                "parse_command": parse_command, "BLOCK_MEDIA_USER_IDS": set(),
-                "push_recent_message": Mock(), "SPAM_ENABLED": False,
-                "GAME_CARD_CHANNELS": set(), "LAUGH_KEYWORDS": (), "EMOJI_IMAGES": {},
-                "GAME_WARN_RE": re.compile(r"(?!)"), "HOTKEYWORD_EXCLUDE_CHANNELS": {1},
-                "check_achievements": Mock(return_value=[]),
-            })
-            if not success:
-                ns["claim_reward"] = Mock(return_value=False)
-            msg = SimpleNamespace(id=4, content="hello", clean_content="hello",
-                author=SimpleNamespace(id=42, bot=False, mention="<@42>"), guild=SimpleNamespace(id=1),
-                channel=SimpleNamespace(id=1, send=AsyncMock()), attachments=[], mentions=[], reference=None)
-            await ns["on_message"](msg)
-            text = msg.channel.send.call_args.kwargs["embed"].description
-            self.assertIn("채팅 경험치: 100 XP", text)
-            self.assertNotIn(ns["XP_CONFIG"]["reward_tiers"][0]["reward"], text)
-            self.assertEqual(ns["XP_CONFIG"]["reward_tiers"][1]["reward"] in text, success)
-            self.assertEqual("!claim" in text, not success)
-            self.assertEqual("받은 보상:" in text, success)
 
     async def test_gateway_awards_only_after_spam_and_media_gates(self):
         for rejected_by in ("spam", "media", None):

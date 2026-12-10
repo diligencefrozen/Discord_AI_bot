@@ -248,7 +248,7 @@ class PublicQuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mentions["users"], [42])
         self.assertEqual(mentions["parse"], [])
         self.assertFalse(kwargs["allowed_mentions"].replied_user)
-        target.followup.send.assert_awaited_once_with("답변을 채널에 올렸어요.", ephemeral=True)
+        target.followup.send.assert_awaited_once_with("✅ 답변을 채널에 올렸어요.", ephemeral=True)
 
     async def test_long_code_answer_is_complete_utf8_attachment(self):
         ns = services()
@@ -389,7 +389,7 @@ class PublicQuestionTests(unittest.IsolatedAsyncioTestCase):
         target.channel.send.assert_awaited_once()
         self.assertNotIn("ephemeral", target.channel.send.call_args.kwargs)
         self.assertEqual(target.channel.send.call_args.kwargs["file"].filename, "generated.png")
-        target.followup.send.assert_awaited_once_with("그림을 채널에 올렸어요.", ephemeral=True)
+        target.followup.send.assert_awaited_once_with("✅ 그림을 채널에 올렸어요.", ephemeral=True)
 
     async def test_all_deletion_and_edit_events_use_one_audit_coordinator(self):
         ns = services()
@@ -437,7 +437,7 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 target.delete.assert_awaited_once()
                 log_channel.send.assert_awaited_once()
                 card = log_channel.send.call_args.kwargs["embed"]
-                self.assertEqual(next(field.value for field in card.fields if field.name == "삭제된 메시지"),
+                self.assertEqual(next(field.value for field in card.fields if field.name == "Deleted Content"),
                                  original)
                 self.assertIn(matched_rule, next(field.value for field in card.fields if "삭제 사유" in field.name))
                 self.assertEqual(target.content, original)
@@ -475,7 +475,7 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 target.delete.assert_awaited_once()
                 log_channel.send.assert_awaited_once()
                 card = log_channel.send.call_args.kwargs["embed"]
-                self.assertEqual(next(field.value for field in card.fields if field.name == "삭제된 메시지"),
+                self.assertEqual(next(field.value for field in card.fields if field.name == "Deleted Content"),
                                  original)
                 reason = next(field.value for field in card.fields if "삭제 사유" in field.name)
                 self.assertIn(matched_rule, reason)
@@ -527,7 +527,7 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 target.delete.assert_awaited_once()
                 log_channel.send.assert_awaited_once()
                 card = log_channel.send.call_args.kwargs["embed"]
-                original = next(field.value for field in card.fields if field.name == "삭제된 메시지")
+                original = next(field.value for field in card.fields if field.name == "Deleted Content")
                 self.assertEqual(original.replace("\u200b", ""), "https://naver.com")
                 self.assertIn("링크", next(field.value for field in card.fields if "사유" in field.name))
                 self.assertIn("수정", str(card.to_dict()))
@@ -584,7 +584,7 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
         rendered = str(payload["embed"].to_dict())
         self.assertIn("시321133발", rendered)
         self.assertIn(moderation_rules.find_badroot(target.content), rendered)
-        self.assertEqual(payload["embed"].description, "**작성자:** <@42>\n**삭제자:** <@99>\n**채널:** <#1>")
+        self.assertEqual(payload["embed"].description, "**User:** <@42>\n**Channel:** <#1>")
         self.assertNotIn("메시지 ID", rendered)
         self.assertIn((target.guild.id, target.id), audit._delivered)
         self.assertNotIn("시321133발", "\n".join(captured.output))
@@ -645,8 +645,8 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
         target.delete.assert_awaited_once()
         log_channel.send.assert_awaited_once()
         card = log_channel.send.call_args.kwargs["embed"]
-        self.assertEqual(card.description, "**작성자:** <@42>\n**삭제자:** <@99>\n**채널:** <#1>")
-        original = next(field.value for field in card.fields if field.name == "삭제된 메시지")
+        self.assertEqual(card.description, "**User:** <@42>\n**Channel:** <#1>")
+        original = next(field.value for field in card.fields if field.name == "Deleted Content")
         detected = next(field.value for field in card.fields if "삭제 사유" in field.name)
         self.assertIn("시321133발", original)
         self.assertIn(moderation_rules.find_badroot(target.content), detected)
@@ -682,7 +682,7 @@ class MainDeletionAuditIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("시321133발", rendered)
         self.assertIn("수정", rendered)
         self.assertEqual(log_channel.send.call_args.kwargs["embed"].description,
-                         "**작성자:** <@42>\n**삭제자:** <@99>\n**채널:** <#1>")
+                         "**User:** <@42>\n**Channel:** <#1>")
         self.assertNotIn("메시지 ID", rendered)
         self.assertIn((target.guild.id, target.id), audit._delivered)
         self.assertNotIn("시321133발", "\n".join(captured.output))
