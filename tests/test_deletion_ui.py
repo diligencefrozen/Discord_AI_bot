@@ -34,9 +34,9 @@ class CompactDeletionCardTests(unittest.TestCase):
     def test_text_only_card_prioritizes_body_with_two_fields(self):
         card = build_deletion_embed(snapshot(), deleted_at=DELETED_AT)
         self.assertEqual(card.title, "메시지 삭제 기록")
-        self.assertEqual(card.description, "**User:** <@855749166764654653>\n**Channel:** <#937715555232780318>")
-        self.assertEqual(list(fields(card)), ["Deleted Content", "삭제 사유"])
-        self.assertEqual(fields(card)["Deleted Content"], "시321133발")
+        self.assertEqual(card.description, "**작성자:** <@855749166764654653>\n**삭제자:** 확인 불가\n**채널:** <#937715555232780318>")
+        self.assertEqual(list(fields(card)), ["삭제된 메시지", "삭제 사유"])
+        self.assertEqual(fields(card)["삭제된 메시지"], "시321133발")
         self.assertIn("시발", fields(card)["삭제 사유"])
         self.assertNotIn("시321133발", fields(card)["삭제 사유"])
         self.assertNotIn("없음", str(card.to_dict()))
@@ -60,7 +60,7 @@ class CompactDeletionCardTests(unittest.TestCase):
         current = replace(snapshot(), author_name="@everyone **fake** <@999>",
                           channel_name="@here [fake](https://evil.test)")
         card = build_deletion_embed(current, deleted_at=DELETED_AT)
-        self.assertEqual(card.description, "**User:** <@855749166764654653>\n**Channel:** <#937715555232780318>")
+        self.assertEqual(card.description, "**작성자:** <@855749166764654653>\n**삭제자:** 확인 불가\n**채널:** <#937715555232780318>")
         for untrusted in ("everyone", "fake", "<@999>", "https://evil.test"):
             self.assertNotIn(untrusted, card.description)
 
@@ -70,7 +70,7 @@ class CompactDeletionCardTests(unittest.TestCase):
                 current = replace(snapshot(), author_id=author_id, channel_id=channel_id,
                                   author_name="", channel_name="")
                 card = build_deletion_embed(current, deleted_at=DELETED_AT)
-                self.assertEqual(card.description, "**User:** 작성자 확인 불가\n**Channel:** 채널 확인 불가")
+                self.assertEqual(card.description, "**작성자:** 작성자 확인 불가\n**삭제자:** 확인 불가\n**채널:** 채널 확인 불가")
                 self.assertNotIn("<@", card.description)
                 self.assertNotIn("<#", card.description)
 
@@ -89,16 +89,16 @@ class CompactDeletionCardTests(unittest.TestCase):
     def test_unknown_body_is_distinct_from_empty_known_body(self):
         unknown = replace(snapshot(), content="", content_available=False)
         empty = snapshot("")
-        self.assertIn("원문 확인 불가", fields(build_deletion_embed(unknown))["Deleted Content"])
-        self.assertIn("본문 없음", fields(build_deletion_embed(empty))["Deleted Content"])
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", fields(build_deletion_embed(unknown))["삭제된 메시지"])
+        self.assertIn("본문 없음", fields(build_deletion_embed(empty))["삭제된 메시지"])
 
     def test_metadata_only_card_does_not_render_empty_sections_or_internal_policy_codes(self):
         card = build_metadata_deletion_embed(snapshot("private body"), deleted_at=DELETED_AT)
-        self.assertEqual(list(fields(card)), ["Deleted Content", "삭제 사유"])
+        self.assertEqual(list(fields(card)), ["삭제된 메시지", "삭제 사유"])
         rendered = str(card.to_dict())
         for unwanted in ("private body", "시발", "private_source", "기록 상태", "0개", "확보 범위"):
             self.assertNotIn(unwanted, rendered)
-        self.assertIn("원문 비공개", fields(card)["Deleted Content"])
+        self.assertIn("원문 비공개", fields(card)["삭제된 메시지"])
 
     def test_metadata_only_card_keeps_nonempty_counts_without_private_media_names(self):
         current = replace(snapshot("private body"), attachment_count=2, sticker_count=1)
@@ -110,7 +110,7 @@ class CompactDeletionCardTests(unittest.TestCase):
         current = replace(snapshot(""), attachment_count=1, attachments_available=False)
         card = build_deletion_embed(current, deleted_at=DELETED_AT)
         self.assertIn("첨부파일 · 1개", fields(card))
-        self.assertIn("메타데이터 확보 불가", fields(card)["첨부파일 · 1개"])
+        self.assertIn("상세 정보 확인 불가", fields(card)["첨부파일 · 1개"])
         self.assertNotIn("스티커", " ".join(fields(card)))
 
     def test_hidden_content_cannot_disclose_custom_emoji_names_or_free_form_reason(self):

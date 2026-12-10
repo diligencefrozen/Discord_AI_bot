@@ -67,7 +67,7 @@ def raw(message_id=100, **kwargs):
 
 
 def field(embed, name):
-    name = {"탐지 사유": "삭제 사유", "탐지 정보": "삭제 사유", "원문": "Deleted Content"}.get(name, name)
+    name = {"탐지 사유": "삭제 사유", "탐지 정보": "삭제 사유", "원문": "삭제된 메시지"}.get(name, name)
     return next(item.value for item in embed.fields if name in item.name)
 
 
@@ -128,7 +128,7 @@ class EmbedTests(unittest.TestCase):
         self.assertIn("시발", field(embed, "탐지 사유"))
         self.assertNotIn("시321133발", field(embed, "탐지 사유"))
         self.assertIn("2026-10-22 19:23:45 KST", embed.footer.text)
-        self.assertEqual(embed.description, "**User:** <@50>\n**Channel:** <#11>")
+        self.assertEqual(embed.description, "**작성자:** <@50>\n**삭제자:** 확인 불가\n**채널:** <#11>")
         self.assertEqual(embed.footer.text, "운영 서버 | 2026-10-22 19:23:45 KST")
         self.assertIn("봇 직접 삭제", field(embed, "삭제 사유"))
         self.assertIn("자동 검열 · 금칙어", field(embed, "삭제 사유"))
@@ -140,13 +140,13 @@ class EmbedTests(unittest.TestCase):
         target.attachments = [SimpleNamespace(id=7, filename="photo.png", content_type="image/png", size=2048,
                                               width=640, height=480, url="https://cdn.discordapp.com/file", is_spoiler=lambda: True)]
         embed = build_deletion_embed(capture_message_snapshot(target))
-        self.assertIn("본문 없음", field(embed, "원문"))
+        self.assertIn("이미지 첨부 메시지", field(embed, "원문"))
         attachment_text = field(embed, "첨부파일")
-        for expected in ("photo.png", "image/png", "2.0 KB", "640×480", "스포일러 예", "image"):
+        for expected in ("photo.png", "image/png", "2.0 KB", "640×480", "스포일러", "image"):
             self.assertIn(expected, attachment_text)
         self.assertNotIn("https://", str(embed.to_dict()))
         del target.content
-        self.assertIn("원문 확인 불가", field(build_deletion_embed(capture_message_snapshot(target)), "원문"))
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", field(build_deletion_embed(capture_message_snapshot(target)), "원문"))
 
     def test_emoji_sticker_gif_video_document_and_embed_metadata(self):
         target = message("안녕 😀 <:wave:1234> <a:dance:5678>")
@@ -174,7 +174,7 @@ class EmbedTests(unittest.TestCase):
         rendered = str(embed.to_dict())
         self.assertNotIn("@everyone", rendered)
         # Only the trusted author reference may be clickable. Body mentions are inert.
-        self.assertEqual(embed.description, "**User:** <@50>\n**Channel:** <#11>")
+        self.assertEqual(embed.description, "**작성자:** <@50>\n**삭제자:** 확인 불가\n**채널:** <#11>")
         self.assertNotIn("<@50>", field(embed, "원문"))
         self.assertNotIn("```", rendered)
         self.assertNotIn("https://evil.test", rendered)
@@ -402,7 +402,7 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.on_raw_message_delete(raw())
         self.destination.send.assert_awaited_once()
         rendered = str(self.destination.send.call_args.kwargs["embed"].to_dict())
-        for expected in ("<#11>", "작성자 확인 불가", "원문 확인 불가"):
+        for expected in ("<#11>", "작성자 확인 불가", "삭제된 내용을 확인할 수 없습니다."):
             self.assertIn(expected, rendered)
         self.assertNotIn("메시지 ID", rendered)
         self.assertNotIn("<@", rendered)
@@ -582,7 +582,7 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.remember(message("ambiguous unknown version")).content, current.content)
         self.service.on_raw_message_edit(raw(data={"content": "unknown new version"}))
         await self.service.on_raw_message_delete(raw())
-        self.assertIn("원문 확인 불가", field(self.destination.send.call_args.kwargs["embed"], "원문"))
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", field(self.destination.send.call_args.kwargs["embed"], "원문"))
 
     def test_strict_extra_source_settings_and_deprecated_variables(self):
         for raw_value in ("12,", '"12"', "12,no", "0", str(2 ** 64), "１２", "9" * 6000):
@@ -648,7 +648,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.on_raw_message_delete(raw())
         embed = self.channel.send.call_args.kwargs["embed"]
         self.assertNotIn("봇 직접 삭제", field(embed, "삭제 사유"))
-        self.assertIn("일반 삭제", field(embed, "삭제 사유"))
+        self.assertIn("사유 확인 불가", field(embed, "삭제 사유"))
         self.assertNotIn("탐지 금칙어", field(embed, "탐지 사유"))
 
     async def test_gateway_before_failed_http_is_confirmed_external_and_never_false_bot_success(self):
@@ -684,11 +684,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.on_raw_message_delete(raw())
         await self.service.on_raw_message_delete(raw(101))
         first, second = (call.kwargs["embed"] for call in self.channel.send.call_args_list)
-        self.assertIn("일반 삭제", field(first, "삭제 사유"))
-        self.assertIn("삭제자 확인 불가", field(first, "삭제 사유"))
+        self.assertIn("사유 확인 불가", field(first, "삭제 사유"))
+        self.assertIn("**삭제자:** 확인 불가", first.description)
         self.assertEqual(field(first, "원문"), "시321133발")
-        self.assertIn("원문 확인 불가", field(second, "원문"))
-        self.assertIn("추정하지 않습니다", field(second, "탐지 사유"))
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", field(second, "원문"))
+        self.assertIn("**삭제자:** 확인 불가", second.description)
 
     async def test_bots_dm_unrouted_and_log_channel_recursion_are_ignored(self):
         self.service.all_guild_channels = False
@@ -736,7 +736,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service.remember(message("old body"))
         self.service.on_raw_message_edit(raw(data={"content": "new body"}))
         await self.service.on_raw_message_delete(raw())
-        self.assertIn("원문 확인 불가", field(self.channel.send.call_args.kwargs["embed"], "원문"))
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", field(self.channel.send.call_args.kwargs["embed"], "원문"))
         updated = message("current body", message_id=101)
         self.service.remember(updated)
         await self.service.on_raw_message_delete(raw(101))
@@ -830,7 +830,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         self.assertTrue(await pending)
         embed = self.channel.send.call_args.kwargs["embed"]
-        self.assertIn("원문 확인 불가", field(embed, "원문"))
+        self.assertIn("삭제된 내용을 확인할 수 없습니다.", field(embed, "원문"))
         self.assertNotIn("outdated original", str(embed.to_dict()))
 
     async def test_reliable_edit_while_http_pending_restores_current_original(self):
