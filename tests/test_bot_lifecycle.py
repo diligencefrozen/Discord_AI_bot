@@ -36,6 +36,7 @@ def lifecycle():
         "_slash_registration_state": bot_ui.SlashCommandRegistrationState(),
         "_slash_visibility_audit": SlashVisibilityAudit(), "slash_sync_mode": slash_sync_mode,
         "EDIT_MODERATION": SimpleNamespace(start=Mock(), close=AsyncMock()),
+        "COMMUNITY_AI": SimpleNamespace(start=Mock(), close=AsyncMock()),
         "_intro_view_registered": False, "_runtime_tasks_started": True,
         "_intro_view": lambda: bot_ui.IntroView(), "TypingIntroView": bot_ui.TypingIntroView,
         "load_xp_data": Mock(), "load_achievements_data": Mock(),
@@ -87,11 +88,13 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({item.custom_id for view in bot.persistent_views for item in view.walk_children() if isinstance(item, discord.ui.Button)}, {"ui:question", "ui:image", "ui:growth", "ui:menu"})
                 for _ in range(3):
                     await ns["on_ready"]()
+                ns["COMMUNITY_AI"].start.assert_called_once_with()
                 bot.tree.sync.assert_not_awaited()
                 ns["load_xp_data"].assert_not_called()
                 ns["load_achievements_data"].assert_not_called()
         finally:
             await bot.close()
+            ns["COMMUNITY_AI"].close.assert_awaited_once_with()
 
     async def test_opt_in_setup_syncs_global_once_even_on_concurrent_helpers_and_ready(self):
         ns = lifecycle()

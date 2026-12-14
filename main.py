@@ -29,6 +29,9 @@ from edit_moderation import EditModerationService, evaluate_policy
 from slash_visibility import SlashVisibilityAudit, slash_sync_mode
 from slash_access import slash_access_report_with_refresh
 from bot_storage import PickleStore
+from community_ai import Settings as CommunityAISettings
+from community_ai_store import Store as CommunityAIStore
+from community_ai_service import CommunityAI, register as register_community_ai
 from bot_metrics import MetricsStore
 from ai_providers import (
     AIProviderError,
@@ -69,7 +72,7 @@ load_dotenv()
 # 24시간 경험치 시스템 (Daily XP & Rewards)
 # ────────────────────────────────────────────────────────────────────────────
 
-def _state_path(filename: str) -> Path:
+def _state_path(filename: str, *, migrate_legacy: bool = True) -> Path:
     """Return a state path while preserving the historical CWD default.
 
     Northflank deployments can mount a persistent volume and set ``DATA_DIR``
@@ -83,7 +86,7 @@ def _state_path(filename: str) -> Path:
     # One-time migration for deployments that previously wrote to CWD. Copy
     # the primary and adjacent backup generations only when their target is
     # absent, preserving existing mounted-volume data and Pickle bytes.
-    if configured and target != legacy:
+    if migrate_legacy and configured and target != legacy:
         candidates = [legacy, *legacy.parent.glob(f"{legacy.name}.bak.*")]
         for source in candidates:
             destination = root / source.name
@@ -2225,6 +2228,15 @@ async def _generate_image_bytes(prompt: str, *, requester_id: Optional[int] = No
     async with _image_generation_semaphore:
         return await generate_horde_image(prompt, config=HORDE_CONFIG)
 
+
+async def _generate_community_text(prompt, *, system_prompt, max_tokens, requester_id=None):
+    if GEMINI_CONFIG is None or GEMINI_LIMITER is None:
+        raise AIProviderError(TEXT_AI_CONFIG_ERROR or "Gemini 설정을 확인해 주세요.")
+    return await generate_gemini_text(
+        prompt, system_prompt=system_prompt, max_tokens=max_tokens, temperature=0.3,
+        config=GEMINI_CONFIG, limiter=GEMINI_LIMITER, user_id=requester_id,
+    )
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.typing = True
@@ -2237,8 +2249,10 @@ class Doribot(commands.Bot):
         await _register_slash_commands_once(sync=_slash_sync_requested())
         _register_intro_views_once()
         EDIT_MODERATION.start()
+        COMMUNITY_AI.start()
 
     async def close(self):
+        await COMMUNITY_AI.close()
         await EDIT_MODERATION.close()
         await super().close()
 
@@ -4870,6 +4884,15 @@ async def on_disconnect():
     logging.info("경험치 데이터 저장 완료")
 
 # ────────── 실행 ──────────
+COMMUNITY_AI = CommunityAI(
+    bot, CommunityAISettings.read(os.environ, lambda code: logging.warning("event=community_config reason=%s", code)),
+    CommunityAIStore(_state_path("community_ai.sqlite3", migrate_legacy=False)),
+    _generate_community_text, _metric,
+    set(LOG_ROUTES) | {int(value) for value in [os.getenv("MOD_LOG_CHANNEL_ID", "").strip()]
+                       if value.isascii() and value.isdecimal() and len(value) <= 20},
+)
+register_community_ai(bot, COMMUNITY_AI)
+
 if __name__ == "__main__":
     try:
         bot.run(DISCORD_TOKEN)
