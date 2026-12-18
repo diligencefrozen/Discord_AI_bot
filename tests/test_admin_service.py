@@ -256,8 +256,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nickname_before_after_validation_and_no_global_username_edits(self):
         request = await self.request("nickname", value="새 별명")
-        self.assertIn("변경 전 서버 별명: 기존 별명", request.preview)
-        self.assertIn("변경 후 서버 별명: 새 별명", request.preview)
+        self.assertIn("별명 기존 별명 → 새 별명", request.preview)
         await self.service.execute(self.interaction, request)
         self.target.edit.assert_awaited_once_with(nick="새 별명", reason="Doribot nickname; actor=10")
         for value in ("", "가" * 33):
@@ -266,7 +265,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ban_unban_and_kick_are_confirmed_permanent_native_actions(self):
         request = await self.request("ban", reason="sensitive reason")
-        self.assertIn("자동 해제 없음", request.preview)
+        self.assertIn("직접 해제", request.preview)
+        self.assertIn("기존 메시지는 남아요", request.preview)
         self.interaction.guild.ban.assert_not_awaited()
         await self.service.execute(self.interaction, request)
         self.interaction.guild.ban.assert_awaited_once_with(self.target, reason="Doribot ban; actor=10", delete_message_seconds=0)
@@ -390,8 +390,21 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, caught.exception.message)
         self.assertNotIn(secret, repr(self.service.audit))
         self.assertEqual(set(self.service.audit[0]), {"at", "actor_id", "guild_id", "target_id", "action", "result"})
-        self.assertIn("재시작 시 초기화", self.service.recent_log_text(100))
-        self.assertNotIn("discord_forbidden", self.service.recent_log_text(101))
+        text = self.service.recent_log_text(100)
+        self.assertIn("최근 1건 · 실패 1건", text)
+        self.assertIn("타임아웃 (실패) · <@10> → <@20>", text)
+        self.assertNotIn("discord_forbidden", text)
+        self.assertEqual(self.service.recent_log_text(101), "**📋 관리 기록**\n아직 기록이 없어요.")
+
+    async def test_recent_actions_are_one_line_each_newest_first(self):
+        for _ in range(15):
+            await self.service.execute(self.interaction, await self.request())
+        await self.service.execute(self.interaction, await self.request("lock", target_id=None))
+        lines = self.service.recent_log_text(100).splitlines()
+        self.assertEqual(len(lines), 16)
+        self.assertEqual(lines[0], "**📋 관리 기록** · 최근 15건")
+        self.assertIn("채팅 잠금 · <@10> → <#200>", lines[1])
+        self.assertNotIn("완료", lines[2])
 
     async def test_audit_is_bounded_and_log_delivery_failure_does_not_reexecute(self):
         self.service = admin.AdminService(audit_limit=2)
@@ -560,8 +573,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(action=action):
                 request = await self.request(action, target_id=None)
                 self.assertIn("허용 →", request.preview)
-                self.assertIn("역할별 쓰기 허용", request.preview)
-                self.assertIn("상속", request.preview)
+                self.assertIn("역할별 허용", request.preview)
+                self.assertIn("서버 설정을 따라요", request.preview)
                 await self.service.execute(self.interaction, request)
                 call = channel.set_permissions.call_args
                 self.assertIs(call.args[0], self.interaction.guild.default_role)

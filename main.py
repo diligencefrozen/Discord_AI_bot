@@ -4698,27 +4698,37 @@ async def _admin_action_service(interaction, action_id):
         return
     await _interaction_defer(interaction)
     status = await DELETION_AUDIT.refresh_diagnostics(interaction.guild)
-    destination = ", ".join(f"<#{cid}>" for cid in status["destination_ids"]) or "미지정"
-    delivery = {
-        "ready": "사용 가능", "disabled": "꺼짐",
-        "destination_missing": "기록 채널을 지정해 주세요",
-        "destination_ambiguous": "기록 채널을 하나만 지정해 주세요",
-        "destination_bot_view_channel": "채널 보기 권한 필요",
-        "destination_bot_send_messages": "메시지 보내기 권한 필요",
-        "destination_bot_embed_links": "링크 첨부 권한 필요",
-    }.get(status["reason"], "기록 채널과 봇 권한을 확인해 주세요")
-    last_full = status["last_full"]
-    last_sent = discord.utils.format_dt(last_full, style="R") if last_full else "없음"
-    status_text = (
-        "**⚙️ 운영 상태**\n"
-        f"금칙어 {len(active_bad_roots())}개 · 명령어 {len(bot.tree.get_commands())}개 "
-        f"({'게시 완료' if _slash_registration_state.synced else '게시 미확인'})\n\n"
-        f"**삭제 기록** · {destination} · {delivery}\n"
-        f"기록 대상 {status['eligible_source_count']}개 채널 · 제외 {status['excluded_source_count']}개\n"
-        f"상세 {status['sent_full']}건 · 기본 {status['sent_metadata_only']}건 · 제한 {status['sent_restricted']}건\n"
-        f"실패 {status['failed']}건 · 건너뜀 {status['skipped']}건 · 누락 {status['dropped']}건\n"
-        f"마지막 상세 전송 {last_sent} · 봇 재시작 시 집계 초기화"
-    )
+    command_summary = f"명령어 {len(bot.tree.get_commands())}개"
+    if not _slash_registration_state.synced:
+        command_summary += " (등록 확인 필요)"
+    lines = ["**⚙️ 운영 상태**", f"금칙어 {len(active_bad_roots())}개 · {command_summary}"]
+    reason = status["reason"]
+    destination = ", ".join(f"<#{cid}>" for cid in status["destination_ids"])
+    if reason == "ready":
+        lines.append(f"삭제 기록 {status['eligible_source_count']}개 채널 → {destination}")
+    else:
+        hint = {
+            "disabled": "꺼짐",
+            "destination_missing": "기록 채널을 지정해 주세요.",
+            "destination_ambiguous": "기록 채널을 하나만 지정해 주세요.",
+            "destination_bot_view_channel": "봇에 채널 보기 권한이 필요해요.",
+            "destination_bot_send_messages": "봇에 메시지 보내기 권한이 필요해요.",
+            "destination_bot_embed_links": "봇에 링크 첨부 권한이 필요해요.",
+        }.get(reason, "기록 채널과 봇 권한을 확인해 주세요.")
+        channel = f" {destination}" if reason.startswith("destination_bot_") else ""
+        lines.append(f"삭제 기록{channel} · {hint}")
+    sent = status["sent_full"] + status["sent_metadata_only"] + status["sent_restricted"]
+    if sent:
+        summary = f"재시작 후 {sent:,}건 중 원문 포함 {status['sent_full']:,}건"
+        if status["last_full"]:
+            summary += f" (마지막 전송 {discord.utils.format_dt(status['last_full'], style='R')})"
+        lines.append(summary)
+    issues = [f"{label} {status[key]:,}건" for key, label in (
+        ("failed", "전송 실패"), ("dropped", "누락")
+    ) if status[key]]
+    if issues:
+        lines.append("⚠️ " + " · ".join(issues))
+    status_text = "\n".join(lines)
     if await handle_admin_action(interaction, action_id, status_text=status_text):
         return
     await _interaction_send(interaction, "관리 작업을 선택해 주세요.")

@@ -584,11 +584,12 @@ class HistoryScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.rate_limited, 2)
         self.assertEqual(result.partial_window, 1)
         text = worker.status_text(1)
-        self.assertIn("72시간", text)
-        self.assertIn("96시간", text)
+        self.assertIn("3일마다 최근 4일치 검사", text)
+        self.assertIn("요청 제한 2건", text)
+        self.assertIn("일부만 확인한 채널 1개", text)
         self.assertNotIn("SECRET_BODY", text + " ".join(logs.output))
-        self.assertIn("검사 0", worker.status_text(2))
-        self.assertNotIn(str(channel.id), worker.status_text(2).split("마지막 완료")[0])
+        self.assertIn("첫 검사 대기 중", worker.status_text(2))
+        self.assertNotIn("요청 제한", worker.status_text(2))
 
     async def test_lifecycle_waits_ready_singleton_reconnect_and_cancellation(self):
         channel = Channel()
@@ -624,11 +625,13 @@ class HistoryScanTests(unittest.IsolatedAsyncioTestCase):
         await worker.close()
         self.assertIsNone(worker._task)
 
-    async def test_disabled_scan_and_restart_are_explicit(self):
+    async def test_disabled_scan_only_shows_active_mode(self):
         worker = service(config=replace(EditModerationConfig(), scan_enabled=False))
         self.assertIsNone(worker.start())
         self.assertIsNone((await worker.scan_once()).last_started)
-        self.assertIn("재시작", worker.status_text())
+        self.assertEqual(worker.status_text(), "**🛡️ 수정 검열** · 실시간만 켜짐")
+        disabled = service(config=replace(EditModerationConfig(), enabled=False))
+        self.assertEqual(disabled.status_text(), "**🛡️ 수정 검열** · 꺼짐")
         self.assertEqual(service()._outcomes, {})
 
     async def test_status_shows_started_next_kst_and_rate_limit_count(self):
@@ -637,16 +640,29 @@ class HistoryScanTests(unittest.IsolatedAsyncioTestCase):
         worker.status.next_run_at = NOW + timedelta(hours=72)
         worker.status.rate_limited = 3
         text = worker.status_text()
-        self.assertIn("최근 시작: 10-22 21:00 KST", text)
-        self.assertIn("다음 예정: 10-25 21:00 KST", text)
-        self.assertIn("속도 제한 3", text)
-        # An unscanned guild may see the content-free planned scheduler time,
-        # while another guild's counters or start timestamp stay private.
+        self.assertIn("시작 10/22 21:00 · 다음 검사 10/25 21:00 (한국 시간)", text)
+        self.assertIn("요청 제한 3건", text)
         unscanned = worker.status_text(987)
-        self.assertIn("최근 시작: 없음", unscanned)
-        self.assertIn("다음 예정: 10-25 21:00 KST", unscanned)
-        self.assertIn("속도 제한 0", unscanned)
-        self.assertLess(len(text), 1000)
+        self.assertIn("첫 검사 대기 중", unscanned)
+        self.assertIn("다음 검사 10/25 21:00", unscanned)
+        self.assertNotIn("10/22", unscanned)
+        self.assertNotIn("요청 제한", unscanned)
+        self.assertNotIn("오류", unscanned)
+
+    async def test_completed_scan_summary_hides_empty_alerts(self):
+        worker = service()
+        worker.status.last_started = NOW
+        worker.status.last_finished = NOW + timedelta(minutes=2)
+        worker.status.messages_examined = 1220
+        worker.status.edits_seen = 27
+        text = worker.status_text()
+        self.assertIn("완료 10/22 21:02", text)
+        self.assertIn("1,220건 확인 · 수정 27건 · 위반 없음", text)
+        self.assertNotIn("⚠️", text)
+        self.assertEqual(len(text.splitlines()), 4)
+        worker.status.violations_found = 3
+        worker.status.deleted = 2
+        self.assertIn("위반 3건 · 삭제 2건", worker.status_text())
 
     async def test_cancelled_scan_is_interrupted_and_has_no_completion_time(self):
         started = asyncio.Event()
@@ -666,7 +682,7 @@ class HistoryScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(worker.status.interrupted)
         self.assertIsNone(worker.status.last_finished)
         self.assertFalse(worker.status.scan_in_progress)
-        self.assertIn("중단됨", worker.status_text(1))
+        self.assertIn("정기 검사 중단", worker.status_text(1))
 
 
 if __name__ == "__main__":

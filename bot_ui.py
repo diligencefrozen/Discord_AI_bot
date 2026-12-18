@@ -19,7 +19,7 @@ SPECIAL_ADMIN_USER_IDS_ENV = "SPECIAL_ADMIN_USER_IDS"
 SPECIAL_ADMIN_GUILD_IDS_ENV = "SPECIAL_ADMIN_GUILD_IDS"
 _COMMAND_ADAPTER_MARKER = "doribot_ui_adapter"
 UNAUTHORIZED_ADMIN_MESSAGE = (
-    "권한이 없습니다. 이 기능은 서버 소유자 또는 도리봇 파딱만 사용할 수 있어요."
+    "서버 소유자와 도리봇 파딱만 쓸 수 있어요."
 )
 
 
@@ -532,7 +532,7 @@ class AdminPanelView(_ViewBase):
             data = getattr(interaction, "data", {}) or {}
             action_id = getattr(interaction, "custom_id", None) or data.get("custom_id")
             if not any(button.custom_id == action_id for button in self.children):
-                await _ephemeral(interaction, "다시 /관리에서 작업을 선택해 주세요.")
+                await _ephemeral(interaction, "/관리에서 다시 선택해 주세요.")
                 return
             try:
                 await self.action_service(interaction, action_id)
@@ -636,7 +636,7 @@ async def admin_panel_response(interaction: Any, *, action_service: Callable[...
     if log_admin_access(interaction, source="slash") is not None:
         await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
         return
-    await _ephemeral(interaction, "**🛡️ 도리봇 관리**\n회원이나 채널 설정을 바꿀 때는 실행 전에 한 번 더 확인해요.",
+    await _ephemeral(interaction, "**🛡️ 도리봇 관리**",
                      view=AdminPanelView(action_service=action_service,
                                          actor_id=interaction.user.id, guild_id=interaction.guild.id),
                      allowed_mentions=_no_mentions())

@@ -72,15 +72,30 @@ class AdminAdapterTests(unittest.IsolatedAsyncioTestCase):
             await ns["_admin_action_service"](target(user_id), "admin:settings")
             ns["handle_admin_action"].assert_awaited_once()
             text = ns["handle_admin_action"].call_args.kwargs["status_text"]
-            self.assertIn("게시 미확인", text)
-            self.assertIn("재시작 시 집계 초기화", text)
-            self.assertIn("기록 대상 3개 채널 · 제외 2개", text)
-            self.assertIn("상세 8건 · 기본 2건 · 제한 3건", text)
-            self.assertIn("실패 1건 · 건너뜀 4건 · 누락 0건", text)
-            self.assertIn("<#1064823080100306995>", text)
-            self.assertIn("마지막 상세 전송 <t:", text)
+            self.assertIn("등록 확인 필요", text)
+            self.assertIn("삭제 기록 3개 채널 → <#1064823080100306995>", text)
+            self.assertIn("재시작 후 13건 중 원문 포함 8건", text)
+            self.assertIn("마지막 전송 <t:", text)
+            self.assertIn("⚠️ 전송 실패 1건", text)
+            self.assertNotIn("누락", text)
             self.assertNotIn("테스트", text)
-            self.assertLess(len(text), 300)
+            self.assertLessEqual(len(text.splitlines()), 5)
+
+    async def test_quiet_status_and_permission_hint(self):
+        ns = adapters()
+        ns["_slash_registration_state"].synced = True
+        status = ns["DELETION_AUDIT"].refresh_diagnostics.return_value
+        status.update(sent_full=0, sent_metadata_only=0, sent_restricted=0, failed=0, last_full=None)
+        await ns["_admin_action_service"](target(), "admin:settings")
+        text = ns["handle_admin_action"].await_args.kwargs["status_text"]
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertNotIn("0건", text)
+        self.assertNotIn("등록 확인 필요", text)
+        status.update(reason="destination_bot_embed_links")
+        await ns["_admin_action_service"](target(), "admin:settings")
+        text = ns["handle_admin_action"].await_args.kwargs["status_text"]
+        self.assertIn("<#1064823080100306995> · 봇에 링크 첨부 권한이 필요해요.", text)
+        self.assertNotIn("destination_bot", text)
 
     async def test_member_tools_do_not_wait_for_deletion_rest_diagnostics(self):
         ns = adapters()
