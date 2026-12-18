@@ -601,17 +601,18 @@ class EditModerationService:
             return value.astimezone(timezone(timedelta(hours=9))).strftime("%m-%d %H:%M KST") if value else "없음"
         started, finished = timestamp(stats.last_started), timestamp(stats.last_finished)
         next_run = timestamp(stats.next_run_at or self.status.next_run_at)
-        return ("🛡️ 검열 상태\n"
-                f"수정 메시지 검열: {'활성' if self.config.enabled else '사용 안 함'} · {self.last_event_code}\n"
-                f"백스캔: {'사용' if self.config.scan_enabled and self.config.enabled else '사용 안 함'}"
-                f" · {self.config.interval_hours:g}시간 간격 / 생성 후 {self.config.lookback_hours:g}시간 범위\n"
-                f"마지막 완료: {finished} · {'검사 중' if stats.scan_in_progress else '중단됨' if stats.interrupted else '대기'}\n"
-                f"최근 시작: {started} · 다음 예정: {next_run}\n"
+        enabled = self.config.enabled
+        scan = self.config.scan_enabled and enabled
+        state = "검사 중" if stats.scan_in_progress else "중단됨" if stats.interrupted else "대기"
+        schedule = (f"{self.config.interval_hours:g}시간마다 최근 {self.config.lookback_hours:g}시간 확인 · {state}"
+                    if scan else "꺼짐")
+        return (f"**🛡️ 수정 메시지 검열** · {'켜짐' if enabled else '꺼짐'}\n"
+                f"정기 검사 · {schedule}\n"
+                f"최근 시작: {started} · 마지막 완료: {finished}\n"
+                f"다음 예정: {next_run if scan else '없음'}\n"
                 f"검사 {stats.messages_examined} · 수정 {stats.edits_seen} · 위반 {stats.violations_found} · 삭제 {stats.deleted}\n"
-                f"부분 채널 {stats.partial_window} · 권한 제한 {stats.forbidden} · 제외 {stats.excluded}"
-                f" · 속도 제한 {stats.rate_limited} · 이력 면제 불명 {stats.historical_exemption_unknown} · 오류 {stats.errors}\n"
-                "재시작 시 검사 상태·중복/면제 기록 초기화. 비공개 채널 내용은 표시하지 않습니다.\n"
-                "조회는 생성 시각 기준: 오프라인 중 96시간보다 오래된 글의 수정은 탐지를 보장하지 않습니다.")
+                f"권한 부족 {stats.forbidden} · 속도 제한 {stats.rate_limited} · 오류 {stats.errors}\n"
+                "검사 기록은 봇 재시작 시 초기화돼요.")
 
 
 __all__ = ["PolicyViolation", "evaluate_policy", "EditModerationConfig", "EditModerationService", "ScanStatus"]

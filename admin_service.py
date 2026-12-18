@@ -23,12 +23,13 @@ from bot_ui import (
     admin_authorization_reason, configured_special_admin_ids, log_admin_access,
 )
 
-TIMEOUT_MINUTES = (1, 5, 10, 60, 1440, 10080, 40320)
+TIMEOUT_LABELS = {1: "1분", 5: "5분", 10: "10분", 60: "1시간", 1440: "1일", 10080: "7일", 40320: "28일"}
+TIMEOUT_MINUTES = tuple(TIMEOUT_LABELS)
 ACTION_LABELS = {
-    "timeout": "채팅금지", "untimeout": "타임아웃 해제", "nickname": "서버 별명 변경",
+    "timeout": "타임아웃", "untimeout": "타임아웃 해제", "nickname": "서버 별명 변경",
     "reset_nickname": "서버 별명 초기화", "ban": "영구 밴", "unban": "밴 해제",
     "kick": "추방", "cleanup": "최근 메시지 정리", "slowmode": "채널 슬로우모드",
-    "lock": "현재 채널 쓰기 잠금", "unlock": "현재 채널 쓰기 상속", "warn": "임시 경고",
+    "lock": "채팅 잠금", "unlock": "잠금 해제", "warn": "임시 경고",
 }
 PERMISSIONS = {
     "timeout": "moderate_members", "untimeout": "moderate_members",
@@ -91,10 +92,10 @@ class AdminRequest:
 
     @property
     def preview(self) -> str:
-        target = f"사용자 ID `{self.target_id}`" if self.target_id else f"채널 ID `{self.channel_id}`"
+        target = f"<@{self.target_id}> (`{self.target_id}`)" if self.target_id else f"<#{self.channel_id}>"
         value = ""
         if self.action == "timeout":
-            value = f"\n기한: {self.value}분 · Discord에 만료 시각 저장"
+            value = f"\n기간: {TIMEOUT_LABELS[self.value]}"
         elif self.action in ("nickname", "reset_nickname"):
             value = (f"\n변경 전 서버 별명: {_safe_text(self.before_value) if self.before_value else '설정 없음'}"
                      f"\n변경 후 서버 별명: {_safe_text(self.value) if self.value else '기본 계정 표시명 사용'}")
@@ -103,16 +104,16 @@ class AdminRequest:
         elif self.action == "slowmode":
             value = f"\n변경 전: {self.before_value}초\n변경 후: {self.value}초 (0초는 해제)"
         elif self.action in ("lock", "unlock"):
-            after = "거부(False)" if self.action == "lock" else "상속(None)"
+            after = "거부" if self.action == "lock" else "상속"
             value = (f"\n@everyone 메시지 쓰기: {self.before_value} → {after}"
-                     "\n다른 권한 덮어쓰기는 보존합니다. 별도 역할의 명시적 쓰기 허용은 계속 적용될 수 있습니다."
-                     "\n해제는 상속으로 변경하며 잠금 이전 상태 복원을 보장하지 않습니다.")
+                     "\n역할별 쓰기 허용은 유지돼요."
+                     "\n잠금을 풀면 이전 설정 대신 서버 권한을 상속해요.")
         elif self.action == "warn":
-            value = "\n범위: 이 서버의 임시 경고 횟수만 증가 · 자동 제재 없음 · 봇 재시작 시 초기화"
+            value = "\n범위: 이 서버의 경고 1회 추가 · 자동 제재 없음 · 봇 재시작 시 초기화"
         elif self.action == "ban":
             value = "\n기한: 영구 · 자동 해제 없음 · 기존 메시지는 보존"
         return (f"**{ACTION_LABELS[self.action]} 확인**\n대상: {target}{value}\n"
-                f"사유: {_safe_text(self.reason)}\n\n아래 확인을 누르면 실행합니다. 확인 화면은 2분 후 만료됩니다.")
+                f"사유: {_safe_text(self.reason)}\n\n2분 안에 확인해 주세요.")
 
 
 class AdminService:
@@ -155,11 +156,11 @@ class AdminService:
     async def warning_text(self, interaction: Any, target_id: int) -> str:
         await self.member(interaction, target_id)
         entry = self._warnings.get((interaction.guild.id, target_id))
-        lines = ["**⚠️ 이 서버 임시 경고**", f"대상 ID `{target_id}` · 경고 {entry['count'] if entry else 0}회",
-                 "인메모리 기록 · 봇 재시작 시 초기화 · 자동 제재 없음",
-                 f"전체 서버 합계 최근 {self._warning_limit}명 보관 · 초과 시 오래된 대상 기록 삭제"]
+        lines = [f"**⚠️ <@{target_id}> · 임시 경고 {entry['count'] if entry else 0}회**",
+                 "자동 제재 없음 · 봇 재시작 시 초기화"]
         if entry:
-            lines.append(f"최근 시각: {entry['at']} · 조치자 ID `{entry['actor_id']}`")
+            stamp = discord.utils.format_dt(datetime.fromisoformat(entry["at"]), style="f")
+            lines.append(f"최근 경고 {stamp} · <@{entry['actor_id']}>")
         return "\n".join(lines)
 
     async def member(self, interaction: Any, target_id: int) -> Any:
@@ -264,7 +265,7 @@ class AdminService:
                 request = replace(request, before_value=str(channel.slowmode_delay))
             elif action in ("lock", "unlock"):
                 previous = channel.overwrites_for(interaction.guild.default_role).send_messages
-                request = replace(request, before_value={None: "상속(None)", True: "허용(True)", False: "거부(False)"}[previous])
+                request = replace(request, before_value={None: "상속", True: "허용", False: "거부"}[previous])
         except AdminActionError:
             raise
         except Exception as error:
@@ -381,11 +382,15 @@ class AdminService:
 
     def recent_log_text(self, guild_id: int) -> str:
         entries = [entry for entry in self.audit if entry["guild_id"] == guild_id][-15:]
-        lines = ["**📋 최근 관리 작업**", "최근 15건 · 인메모리 최대 200건 · 봇 재시작 시 초기화"]
-        for entry in entries:
-            lines.append(f"{entry['at']} · 관리자 `{entry['actor_id']}` · 대상 `{entry['target_id']}` · {ACTION_LABELS[entry['action']]} · {entry['result']}")
+        lines = ["**📋 관리 기록**", "최근 15건 · 봇 재시작 시 초기화"]
+        for entry in reversed(entries):
+            stamp = discord.utils.format_dt(datetime.fromisoformat(entry["at"]), style="R")
+            result = {"success": "완료", "partial_failure": "일부 실패"}.get(entry["result"], "실패")
+            action = entry["action"]
+            prefix = "#" if action in ("lock", "unlock", "slowmode") else "@"
+            lines.append(f"{stamp} · <@{entry['actor_id']}> → <{prefix}{entry['target_id']}> · {ACTION_LABELS[action]} {result}")
         while len("\n".join(lines)) > 1900 and len(lines) > 2:
-            lines.pop(2)
+            lines.pop()
         return "\n".join(lines) if entries else "\n".join(lines) + "\n아직 관리 작업이 없습니다."
 
 
@@ -418,30 +423,26 @@ class AdminConfirmView(_BoundView):
     def __init__(self, interaction: Any, service: AdminService, request: AdminRequest):
         super().__init__(interaction, service)
         self.request = request
-        self.button("확인 · 실행", "admin:confirm", self.confirm, danger=True)
+        self.button(f"{ACTION_LABELS[request.action]} 확인", "admin:confirm", self.confirm, danger=True)
         self.button("취소", "admin:cancel", self.cancel)
 
     async def confirm(self, interaction: Any) -> None:
         if not await self.interaction_check(interaction):
             return
-        await _defer(interaction)
+        await interaction.response.defer()
         try:
             text = await self.service.execute(interaction, self.request)
         except AdminActionError as error:
             text = error.message
-        for item in self.children:
-            item.disabled = True
-        await _ephemeral(interaction, text, allowed_mentions=_no_mentions())
         self.stop()
+        await interaction.edit_original_response(content=text, view=None, allowed_mentions=_no_mentions())
 
     async def cancel(self, interaction: Any) -> None:
         if not await self.interaction_check(interaction):
             return
         async with self.service._claim_lock:
             self.service._pending.pop(self.request.nonce, None)
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(content="관리 작업을 취소했습니다.", view=self,
+        await interaction.response.edit_message(content="관리 작업을 취소했어요.", view=None,
                                                 allowed_mentions=_no_mentions())
         self.stop()
 
@@ -501,11 +502,11 @@ class AdminActionModal(discord.ui.Modal):
 class AdminMemberSelectView(_BoundView):
     def __init__(self, interaction: Any, service: AdminService):
         super().__init__(interaction, service)
-        self.select = discord.ui.UserSelect(custom_id="admin:member-select", placeholder="서버 멤버를 선택하세요", max_values=1)
+        self.select = discord.ui.UserSelect(custom_id="admin:member-select", placeholder="회원을 검색하거나 선택하세요", max_values=1)
         self.select.callback = self.select_member
         self.add_item(self.select)
-        self.button("사용자 ID로 선택", "admin:member-id", self.manual)
-        self.button("밴 해제 · ID 입력", "admin:unban", self.unban)
+        self.button("ID로 찾기", "admin:member-id", self.manual)
+        self.button("밴 해제", "admin:unban", self.unban)
 
     async def select_member(self, interaction: Any) -> None:
         if not await self.interaction_check(interaction):
@@ -532,7 +533,7 @@ class AdminMemberActionsView(_BoundView):
     def __init__(self, interaction: Any, service: AdminService, target_id: int):
         super().__init__(interaction, service)
         self.target_id = target_id
-        select = discord.ui.Select(custom_id="admin:member-action", placeholder="이 멤버에게 실행할 작업",
+        select = discord.ui.Select(custom_id="admin:member-action", placeholder="작업 선택",
                                    options=[discord.SelectOption(label=ACTION_LABELS[action], value=action)
                                             for action in ("timeout", "untimeout", "nickname", "reset_nickname", "ban", "kick", "warn")])
         select.callback = self.select_action
@@ -550,7 +551,7 @@ class AdminMemberActionsView(_BoundView):
             await _ephemeral(interaction, "메시지 정리는 현재 관리자 선택 메뉴에서 제공하지 않습니다.", allowed_mentions=_no_mentions())
             return
         if action == "timeout":
-            await _ephemeral(interaction, "**⏳ 채팅금지 기간**\n사유 입력과 최종 확인 후 적용됩니다.",
+            await _ephemeral(interaction, "**⏳ 타임아웃 기간**\n사유 입력과 최종 확인 후 적용됩니다.",
                              view=AdminTimeoutView(interaction, self.service, self.target_id))
         elif action in ("untimeout", "nickname", "reset_nickname", "ban", "kick", "cleanup", "warn"):
             await interaction.response.send_modal(AdminActionModal(interaction, self.service, action, target_id=self.target_id))
@@ -572,9 +573,8 @@ class AdminTimeoutView(_BoundView):
     def __init__(self, interaction: Any, service: AdminService, target_id: int):
         super().__init__(interaction, service)
         self.target_id = target_id
-        select = discord.ui.Select(custom_id="admin:timeout-duration", placeholder="채팅금지 기간",
-                                   options=[discord.SelectOption(label=label, value=str(minutes)) for label, minutes in
-                                            zip(("1분", "5분", "10분", "1시간", "1일", "7일", "28일"), TIMEOUT_MINUTES)])
+        select = discord.ui.Select(custom_id="admin:timeout-duration", placeholder="타임아웃 기간",
+                                   options=[discord.SelectOption(label=label, value=str(minutes)) for minutes, label in TIMEOUT_LABELS.items()])
         select.callback = self.select_duration
         self.add_item(select)
 
@@ -595,9 +595,10 @@ class AdminTimeoutView(_BoundView):
 class AdminChannelView(_BoundView):
     def __init__(self, interaction: Any, service: AdminService):
         super().__init__(interaction, service, bind_channel=True)
-        self.button("슬로우모드 설정 / 해제", "admin:slowmode", self.slowmode)
-        self.button("현재 채널 쓰기 잠금", "admin:lock", self.lock)
-        self.button("현재 채널 쓰기 상속", "admin:unlock", self.unlock)
+        self.button("슬로우모드", "admin:slowmode", self.slowmode)
+        if isinstance(interaction.channel, discord.TextChannel):
+            self.button("채팅 잠금", "admin:lock", self.lock)
+            self.button("잠금 해제", "admin:unlock", self.unlock)
 
     async def interaction_check(self, interaction: Any) -> bool:
         if not await super().interaction_check(interaction):
@@ -632,9 +633,8 @@ async def send_member_actions(interaction: Any, target_id: int, service: AdminSe
         nickname = _safe_text(getattr(member, "nick", None) or "설정 없음")
         display = _safe_text(getattr(member, "display_name", target_id))
         admin = "있음" if getattr(member.guild_permissions, "administrator", False) else "없음"
-        text = (f"**👤 {display}**\n사용자 ID `{target_id}` · 이 서버 별명: {nickname}\n"
-                f"Discord 관리자 권한: {admin} · 타임아웃: {timeout}\n"
-                "조치에 필요한 권한과 역할 순서는 실행 직전에 다시 확인합니다.")
+        text = (f"**👤 {display}** · `{target_id}`\n"
+                f"별명 {nickname} · 관리자 권한 {admin} · 타임아웃 {timeout}")
         await _ephemeral(interaction, text, view=AdminMemberActionsView(interaction, service, target_id), allowed_mentions=_no_mentions())
     except AdminActionError as error:
         await _ephemeral(interaction, error.message, allowed_mentions=_no_mentions())
@@ -645,7 +645,7 @@ async def handle_admin_action(interaction: Any, action_id: str, *, status_text: 
     if not await _guard(interaction):
         return True
     if action_id == "admin:members":
-        await _ephemeral(interaction, "**👤 사용자 관리**\n이 서버 멤버를 선택하거나 사용자 ID를 입력하세요.",
+        await _ephemeral(interaction, "**👤 회원 관리**\n회원을 선택해 주세요. 밴을 풀려면 사용자 ID가 필요해요.",
                          view=AdminMemberSelectView(interaction, ADMIN_SERVICE), allowed_mentions=_no_mentions())
     elif action_id == "admin:channel":
         try:
@@ -653,7 +653,10 @@ async def handle_admin_action(interaction: Any, action_id: str, *, status_text: 
         except AdminActionError as error:
             await _ephemeral(interaction, error.message, allowed_mentions=_no_mentions())
             return True
-        await _ephemeral(interaction, "**🔒 이 채널 관리**\nDiscord에 저장됩니다. 쓰기 잠금은 @everyone만 변경하며 역할별 허용은 유지될 수 있어요.\n쓰기 해제는 상속(None)으로 변경하며 잠금 이전 상태 복원이 아닙니다.",
+        text = f"**🔒 <#{interaction.channel.id}> 관리**"
+        if isinstance(interaction.channel, discord.TextChannel):
+            text += "\n채팅 잠금은 @everyone에만 적용돼요. 해제하면 서버 권한을 상속해요."
+        await _ephemeral(interaction, text,
                          view=AdminChannelView(interaction, ADMIN_SERVICE), allowed_mentions=_no_mentions())
     elif action_id == "admin:logs":
         await _ephemeral(interaction, ADMIN_SERVICE.recent_log_text(interaction.guild.id), allowed_mentions=_no_mentions())

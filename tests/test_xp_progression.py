@@ -274,6 +274,11 @@ class XPDeliveryTests(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.gather(*(ns["_announce_vip_winner"](message) for _ in range(3)))
         self.assertEqual(results.count(True), 1)
         channel.send.assert_awaited_once()
+        embed = channel.send.call_args.kwargs["embed"]
+        self.assertIn("전설", embed.title)
+        self.assertIn("축하해요", embed.description)
+        self.assertIn("450 XP", embed.description)
+        self.assertNotIn("적격", str(embed.to_dict()))
         self.assertEqual(ns["get_user_xp"](42)["vip_announcement_delivery"], "sent")
         self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].to_dict()["users"], [42])
 

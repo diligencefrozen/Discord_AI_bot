@@ -332,50 +332,6 @@ class ImageModal(_ModalBase):
         await self.image_service(interaction, prompt)
 
 
-class ModerationTestModal(_ModalBase):
-    """Admin-only test form; the service performs a second auth check."""
-
-    if DISCORD_AVAILABLE:
-        content = discord.ui.TextInput(
-            label="탐지 테스트 문장",
-            placeholder="검사할 문장을 입력하세요",
-            max_length=2000,
-            required=True,
-        )
-
-    def __init__(self, test_service: Callable[..., Awaitable[Any]] | None = None,
-                 *, actor_id: int | None = None, guild_id: int | None = None):
-        if DISCORD_AVAILABLE:
-            super().__init__(title="금칙어 탐지 테스트")
-        else:
-            super().__init__()
-            self.content = discord.TextInput()
-        self.test_service = test_service
-        self.actor_id, self.guild_id = actor_id, guild_id
-
-    async def on_submit(self, interaction: Any) -> None:
-        if (not is_admin_authorized(getattr(interaction, "user", None), getattr(interaction, "guild", None))
-                or (self.actor_id is not None and self.actor_id != getattr(interaction.user, "id", None))
-                or (self.guild_id is not None and self.guild_id != getattr(getattr(interaction, "guild", None), "id", None))):
-            await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
-            return
-        content = str(getattr(self.content, "value", "")).strip()
-        if not content:
-            await _ephemeral(interaction, "검사할 문장을 입력해 주세요.")
-            return
-        if self.test_service is None:
-            await _ephemeral(interaction, "탐지 테스트 기능이 준비되지 않았습니다.")
-            return
-        try:
-            await self.test_service(interaction, content)
-        except Exception as error:
-            logging.warning("event=admin_action result=failed reason=service_error exception_type=%s", type(error).__name__)
-            await _ephemeral(interaction, "탐지 테스트를 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-
-    async def on_error(self, interaction: Any, error: Exception) -> None:
-        await _admin_ui_error(interaction, error)
-
-
 class _IntroActions:
     """Shared callbacks for old message buttons and Components V2 notices."""
 
@@ -543,23 +499,20 @@ class AdminPanelView(_ViewBase):
     """Ephemeral administrator panel with a repeated authorization boundary."""
 
     def __init__(self, *, action_service: Callable[..., Awaitable[Any]] | None = None,
-                 test_service: Callable[..., Awaitable[Any]] | None = None,
                  actor_id: int | None = None, guild_id: int | None = None):
         super().__init__(timeout=300)
         self.action_service = action_service
-        self.test_service = test_service
         self.actor_id, self.guild_id = actor_id, guild_id
-        actions = (("👤 사용자 관리", "admin:members"), ("🔒 채널 관리", "admin:channel"),
-                   ("⚙️ 금칙어", "admin:rules"), ("🧪 탐지 테스트", "admin:test"),
-                   ("📋 관리 기록", "admin:logs"), ("⚙️ 운영 상태", "admin:settings"),
-                   ("🛡️ 수정 메시지 검열", "admin:edit-status"), ("🧪 삭제 로그 전송 테스트", "admin:deletion-test"))
-        if DISCORD_AVAILABLE:
-            for index, (label, custom_id) in enumerate(actions):
-                button = discord.ui.Button(label=label, custom_id=custom_id, style=discord.ButtonStyle.secondary, row=index // 2)
-                button.callback = self._button_callback
-                self.add_item(button)
-        else:
-            self.children = [type("ButtonStub", (), {"label": label, "custom_id": custom_id})() for label, custom_id in actions]
+        actions = (
+            ("👤 회원 관리", "admin:members"), ("🔒 이 채널 관리", "admin:channel"),
+            ("📖 금칙어 목록", "admin:rules"), ("🛡️ 수정 검열 상태", "admin:edit-status"),
+            ("📋 관리 기록", "admin:logs"), ("⚙️ 운영 상태", "admin:settings"),
+        )
+        for index, (label, custom_id) in enumerate(actions):
+            style = discord.ButtonStyle.primary if index < 2 else discord.ButtonStyle.secondary
+            button = _Button(label=label, custom_id=custom_id, style=style, row=index // 2)
+            button.callback = self._button_callback
+            self.add_item(button)
 
     async def interaction_check(self, interaction: Any) -> bool:
         allowed = log_admin_access(interaction, source="button", event="admin_action") is None
@@ -578,9 +531,8 @@ class AdminPanelView(_ViewBase):
         if self.action_service is not None:
             data = getattr(interaction, "data", {}) or {}
             action_id = getattr(interaction, "custom_id", None) or data.get("custom_id")
-            if action_id == "admin:test" and self.test_service is not None:
-                await interaction.response.send_modal(ModerationTestModal(self.test_service, actor_id=self.actor_id or interaction.user.id,
-                                                                          guild_id=self.guild_id or interaction.guild.id))
+            if not any(button.custom_id == action_id for button in self.children):
+                await _ephemeral(interaction, "다시 /관리에서 작업을 선택해 주세요.")
                 return
             try:
                 await self.action_service(interaction, action_id)
@@ -600,11 +552,10 @@ def _rule_display_text(root: str) -> str:
 class ActiveRulesView(_ViewBase):
     """Read-only, private snapshot of the authoritative active policy list."""
 
-    def __init__(self, roots: Iterable[str], *, test_service=None, page_size: int = 20,
+    def __init__(self, roots: Iterable[str], *, page_size: int = 20,
                  actor_id: int | None = None, guild_id: int | None = None):
         super().__init__(timeout=300)
         self.roots = tuple(sorted(set(roots), key=lambda root: (unicodedata.normalize("NFKC", root).casefold(), root)))
-        self.test_service = test_service
         self.actor_id, self.guild_id = actor_id, guild_id
         self.page_index = 0
         self._page_lock = asyncio.Lock()
@@ -627,16 +578,15 @@ class ActiveRulesView(_ViewBase):
         self.pages = tuple(pages)
         self.previous_button = _Button(label="◀ 이전", custom_id="admin:rules:previous", style=discord.ButtonStyle.secondary)
         self.next_button = _Button(label="다음 ▶", custom_id="admin:rules:next", style=discord.ButtonStyle.secondary)
-        self.test_button = _Button(label="🔎 탐지 테스트", custom_id="admin:test", style=discord.ButtonStyle.secondary)
-        for button in (self.previous_button, self.next_button, self.test_button):
+        for button in (self.previous_button, self.next_button):
             button.callback = self._button_callback
             self.add_item(button)
         self._refresh_buttons()
 
     @property
     def content(self) -> str:
-        return (f"🛡️ 도리봇 파딱 · 금칙어 관리\n✅ 활성화된 금칙어: {len(self.roots)}개\n"
-                f"📄 {self.page_index + 1} / {len(self.pages)} 페이지\n\n{self.pages[self.page_index]}")
+        return (f"**📖 금칙어 {len(self.roots)}개** · {self.page_index + 1} / {len(self.pages)} 페이지\n\n"
+                f"{self.pages[self.page_index]}")
 
     def _refresh_buttons(self) -> None:
         self.previous_button.disabled = self.page_index == 0
@@ -658,13 +608,6 @@ class ActiveRulesView(_ViewBase):
             return
         data = getattr(interaction, "data", {}) or {}
         action_id = getattr(interaction, "custom_id", None) or data.get("custom_id")
-        if action_id == "admin:test":
-            if self.test_service is None:
-                await _ephemeral(interaction, "탐지 테스트 기능이 준비되지 않았습니다.")
-            else:
-                await interaction.response.send_modal(ModerationTestModal(self.test_service, actor_id=self.actor_id or interaction.user.id,
-                                                                          guild_id=self.guild_id or interaction.guild.id))
-            return
         if action_id not in ("admin:rules:previous", "admin:rules:next"):
             await _ephemeral(interaction, "관리 작업을 선택해 주세요.")
             return
@@ -679,23 +622,22 @@ def _no_mentions() -> Any:
     return discord.AllowedMentions(users=False, everyone=False, roles=False, replied_user=False)
 
 
-async def send_active_rules_response(interaction: Any, roots: Iterable[str], *, test_service=None) -> None:
+async def send_active_rules_response(interaction: Any, roots: Iterable[str]) -> None:
     """Send the actual engine's roots as an ephemeral, authorized pager."""
     if not is_admin_authorized(getattr(interaction, "user", None), getattr(interaction, "guild", None)):
         await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
         return
-    view = ActiveRulesView(roots, test_service=test_service, actor_id=interaction.user.id, guild_id=interaction.guild.id)
+    view = ActiveRulesView(roots, actor_id=interaction.user.id, guild_id=interaction.guild.id)
     await _ephemeral(interaction, view.content, view=view, allowed_mentions=_no_mentions())
 
 
-async def admin_panel_response(interaction: Any, *, action_service: Callable[..., Awaitable[Any]] | None = None,
-                               test_service: Callable[..., Awaitable[Any]] | None = None) -> None:
+async def admin_panel_response(interaction: Any, *, action_service: Callable[..., Awaitable[Any]] | None = None) -> None:
     """Handle ``/관리`` and never expose panel content to unauthorized users."""
     if log_admin_access(interaction, source="slash") is not None:
         await _ephemeral(interaction, UNAUTHORIZED_ADMIN_MESSAGE)
         return
-    await _ephemeral(interaction, "**🛡️ 도리봇 · 관리자 센터**\n지정된 파딱과 서버 소유자 전용 · 봇 대리 관리\n사용자·채널 관리, 검열 조회와 운영 진단을 선택하세요. 변경은 최종 확인 후 실행됩니다.",
-                     view=AdminPanelView(action_service=action_service, test_service=test_service,
+    await _ephemeral(interaction, "**🛡️ 도리봇 관리**\n회원이나 채널 설정을 바꿀 때는 실행 전에 한 번 더 확인해요.",
+                     view=AdminPanelView(action_service=action_service,
                                          actor_id=interaction.user.id, guild_id=interaction.guild.id),
                      allowed_mentions=_no_mentions())
 
@@ -708,7 +650,6 @@ def register_slash_commands(
     image_service: Callable[..., Awaitable[Any]] | None = None,
     growth_service: Callable[..., Awaitable[Any]] | None = None,
     admin_service: Callable[..., Awaitable[Any]] | None = None,
-    admin_test_service: Callable[..., Awaitable[Any]] | None = None,
 ) -> list[Any]:
     """Register the minimal v6 slash adapters and return command objects.
 
@@ -737,11 +678,9 @@ def register_slash_commands(
         await (growth_service(interaction) if growth_service else _ephemeral(interaction, "성장 정보를 불러올 수 없습니다."))
 
     async def _admin(interaction: Any) -> None:
-        await admin_panel_response(
-            interaction, action_service=admin_service, test_service=admin_test_service
-        )
+        await admin_panel_response(interaction, action_service=admin_service)
 
-    callbacks = (("시작", "도리봇 기능을 시작합니다.", _start), ("질문", "AI에게 질문합니다. 답변은 이 채널에 공개됩니다.", _question), ("그림", "AI 그림을 만듭니다.", _image), ("내정보", "내 성장 정보를 봅니다.", _growth), ("관리", "도리봇 파딱 패널입니다.", _admin))
+    callbacks = (("시작", "도리봇 기능을 시작합니다.", _start), ("질문", "AI에게 질문합니다. 답변은 이 채널에 공개됩니다.", _question), ("그림", "AI 그림을 만듭니다.", _image), ("내정보", "내 성장 정보를 봅니다.", _growth), ("관리", "회원과 채널을 관리하고 운영 상태를 확인합니다.", _admin))
     # Validate all names before mutating the global tree. A failed earlier
     # registration can safely resume using this adapter's command objects,
     # while foreign commands must never be replaced or silently skipped.
@@ -836,7 +775,7 @@ def typing_intro_payload(user: Any, **services: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "SPECIAL_ADMIN_USER_ID", "IntroView", "TypingIntroView", "FeatureMenuView", "QuestionModal", "ImageModal", "ModerationTestModal", "AdminPanelView", "ActiveRulesView",
+    "SPECIAL_ADMIN_USER_ID", "IntroView", "TypingIntroView", "FeatureMenuView", "QuestionModal", "ImageModal", "AdminPanelView", "ActiveRulesView",
     "admin_panel_response", "send_active_rules_response", "admin_authorization_reason", "admin_configuration_diagnostics", "log_admin_access", "configured_special_admin_ids", "is_admin_authorized", "is_authorized_admin", "is_admin_user",
     "register_slash_commands", "SlashCommandRegistrationState", "typing_intro_payload",
 ]

@@ -53,7 +53,8 @@ def context(actor_id=10):
     channel.overwrites_for.return_value = discord.PermissionOverwrite(send_messages=True, view_channel=True, add_reactions=False)
     channel.set_permissions = AsyncMock()
     interaction = SimpleNamespace(user=members[actor_id], guild=guild, channel=channel, data={},
-                                  response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock(),
+                                  edit_original_response=AsyncMock(),
+                                  response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock(),
                                                            edit_message=AsyncMock(), send_modal=AsyncMock()),
                                   followup=SimpleNamespace(send=AsyncMock()))
     return interaction, target, members
@@ -318,6 +319,10 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         channel.edit = AsyncMock()
         self.interaction.channel = channel
         self.interaction.user = self.members[SPECIAL]
+        await admin.handle_admin_action(self.interaction, "admin:channel")
+        response = self.interaction.response.send_message.call_args
+        self.assertEqual([b.custom_id for b in response.kwargs["view"].children], ["admin:slowmode"])
+        self.assertNotIn("잠금", response.args[0])
         self.members[99].guild_permissions.manage_threads = False
         with self.assertRaises(admin.AdminActionError) as caught:
             await self.request("slowmode", target_id=None, value=30)
@@ -417,6 +422,10 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         self.target.edit.assert_not_awaited()
         await confirm.confirm(self.interaction)
         self.target.edit.assert_awaited_once()
+        self.interaction.edit_original_response.assert_awaited_once()
+        result = self.interaction.edit_original_response.await_args.kwargs
+        self.assertIsNone(result["view"])
+        self.assertIn("완료", result["content"])
         self.assertTrue(self.interaction.response.send_message.call_args.kwargs["ephemeral"])
 
     async def test_component_modal_and_confirmation_recheck_actor_guild_and_auth(self):
@@ -498,8 +507,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.service.execute(self.interaction, request)
         text = await self.service.warning_text(self.interaction, 20)
         self.assertIn("경고 2회", text)
-        self.assertIn("조치자 ID `10`", text)
-        self.assertIn("최근 시각", text)
+        self.assertIn("<@10>", text)
+        self.assertIn("최근 경고", text)
         self.assertIn("재시작 시 초기화", text)
         self.assertNotIn("SECRET", repr(self.service._warnings))
         self.assertNotIn("SECRET", repr(self.service.audit))
@@ -550,8 +559,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         for action, after in (("lock", False), ("unlock", None)):
             with self.subTest(action=action):
                 request = await self.request(action, target_id=None)
-                self.assertIn("허용(True)", request.preview)
-                self.assertIn("역할의 명시적 쓰기 허용", request.preview)
+                self.assertIn("허용 →", request.preview)
+                self.assertIn("역할별 쓰기 허용", request.preview)
                 self.assertIn("상속", request.preview)
                 await self.service.execute(self.interaction, request)
                 call = channel.set_permissions.call_args

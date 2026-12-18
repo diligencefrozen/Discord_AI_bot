@@ -6,8 +6,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-import sqlite3
-import tempfile
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -115,10 +113,7 @@ def iter_async(items):
 
 class CommunityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.store = Store(Path(tmp.name) / "community_ai.sqlite3")
-        self.store.initialize()
+        self.store = Store()
         self.guild = NS(id=1, owner_id=9, unavailable=False, default_role=NS(id=1), me=NS(id=90))
         self.user = NS(id=8, bot=False, guild=self.guild, display_name="**도리**",
                        display_avatar=NS(url="https://cdn.discordapp.com/avatars/example"))
@@ -182,9 +177,9 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ctx.reply.await_args.kwargs["mention_author"])
         self.assertEqual(self.ctx.reply.await_args.kwargs["allowed_mentions"], NO_PINGS)
         self.assertEqual(len(self.store.posts(1, 8)), 1)
-        db = self.store.path.read_bytes()
+        metadata = repr(vars(self.store))
         for secret in (TEXTS[0], PROFILE["title"], "system_prompt"):
-            self.assertNotIn(secret.encode(), db)
+            self.assertNotIn(secret, metadata)
 
     async def test_other_member_card_and_withdrawal_deletes_post(self):
         self.chat(8)
@@ -204,6 +199,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         with patch("community_ai_service.confirmation", AsyncMock(return_value=True)) as confirm:
             await self.service.consent(self.ctx, "전체", True)
             self.assertIn("Gemini", confirm.await_args.args[1])
+            self.assertIn("재시작", confirm.await_args.args[1])
         self.assertEqual(self.store.consents(1, "profile"), {9:NOW.timestamp()})
         self.assertEqual(self.store.consents(1, "news"), {9:NOW.timestamp()})
         self.store.consent(1,9,["news"],0,True)
@@ -385,12 +381,11 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.channels[12].send.assert_not_awaited()
         self.assertNotIn("embed", self.ctx.reply.await_args.kwargs)
 
-    async def test_private_channel_blocks_reconciliation(self):
-        self.store.reserve_news(1, "2026-12", 12, 0, preview=False, manual=False)
-        self.store.transition(1, "2026-12", "reserved", "sending", 0)
+    async def test_private_channel_blocks_duplicate_check(self):
         self.channels[12].overwrites = {object():discord.PermissionOverwrite(view_channel=False)}
-        await self.service.recover(self.guild)
-        self.assertEqual(self.store.news(1, "2026-12")["status"], "uncertain")
+        with self.assertRaises(Unavailable):
+            await self.service.publish(self.guild, "2026-12")
+        self.assertEqual(self.store.news(1, "2026-12")["status"], "held")
         self.channels[12].history.assert_not_called()
 
     async def test_second_profile_during_generation_fails_before_history(self):
@@ -416,7 +411,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_awaited_once()
         self.ctx.reply.assert_awaited_once()
 
-    def test_metadata_retention_and_parallel_db_reservation(self):
+    def test_metadata_retention_and_parallel_reservation(self):
         from concurrent.futures import ThreadPoolExecutor
         def reserve():
             try:
@@ -432,8 +427,8 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.store.retain(121*86400)
         self.assertFalse(self.store.posts(1, 8))
         self.store.gate(1, [("target", 8, 60)], 5)
-        self.assertEqual(self.store.news(2, "2026-12")["channel"], "15")
-        self.assertEqual(self.store.news(1, "2026-12")["channel"], "12")
+        self.assertEqual(self.store.news(2, "2026-12")["channel"], 15)
+        self.assertEqual(self.store.news(1, "2026-12")["channel"], 12)
 
     async def test_uncertain_send_no_duplicate_and_restart_reconciliation(self):
         self.channels[12].send.side_effect = TimeoutError()
@@ -444,26 +439,27 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.channels[12].history.side_effect = lambda **k: iter_async([NS(author=self.user, embeds=[embed], id=1),
                                                                      NS(author=self.guild.me, embeds=[embed], id=2)])
         with self.assertRaises(Unavailable):
-            await self.new_service().publish(self.guild, "2026-12")
-        self.assertEqual(self.store.news(1,"2026-12")["message"], "2")
+            await self.service.publish(self.guild, "2026-12", self.owner)
+        self.store = Store()
+        with self.assertRaisesRegex(Unavailable, "이미 발행"):
+            await self.new_service().publish(self.guild, "2026-12", self.owner)
+        self.assertEqual(self.store.news(1,"2026-12")["message"], 2)
+        self.assertEqual(self.store.latest_published(1), "2026-12")
         self.channels[12].send.assert_awaited_once()
 
-    async def test_crash_after_send_and_before_send(self):
-        original = self.store.transition
-        def fail_commit(gid, period, old, new, stamp, **kw):
-            if new in ("published", "uncertain"):
-                raise sqlite3.OperationalError()
-            original(gid, period, old, new, stamp, **kw)
-        with patch.object(self.store, "transition", side_effect=fail_commit), self.assertRaises(sqlite3.Error):
-            await self.service.publish(self.guild, "2026-12")
-        self.assertEqual(self.store.news(1,"2026-12")["status"], "sending")
-        self.store.reserve_news(1, "2026-11", 12, 0, preview=False, manual=False)
-        await self.new_service().recover(self.guild)
-        self.assertEqual(self.store.news(1,"2026-12")["status"], "uncertain")
-        self.assertEqual(self.store.news(1,"2026-11")["status"], "held")
+    async def test_held_retry_keeps_ai_budget_and_consent_snapshot(self):
+        self.grant(news=True)
+        snapshot = self.store.consents(1, "news")
+        self.store.consent(1, 8, ["news"], 0, False)
+        self.assertIn(8, snapshot)
+        self.assertNotIn(8, self.store.consents(1, "news"))
+        self.store.reserve_news(1, "2026-12", 12, 0, preview=False, manual=False)
+        self.assertTrue(self.store.use_news_ai(1, "2026-12"))
+        self.store.transition(1, "2026-12", "reserved", "held", 1)
+        self.store.reserve_news(1, "2026-12", 12, 2, preview=False, manual=True)
+        self.assertFalse(self.store.use_news_ai(1, "2026-12"))
         with self.assertRaises(Unavailable):
-            await self.new_service().publish(self.guild, "2026-12", self.owner)
-        self.channels[12].send.assert_awaited_once()
+            self.store.transition(1, "2026-12", "sending", "published", 3)
 
     async def test_history_truncation_or_error_never_publishes_quiet_issue(self):
         self.service.config = replace(self.config, per_channel=1)
@@ -518,9 +514,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.generate.side_effect = GeminiProviderError(error, "secret")
             before = self.generate.await_count
-            # Independent guild ledgers are simulated by separate fresh DBs for the same issue.
-            self.store = Store(self.store.path.parent / (error+".db"))
-            self.store.initialize()
+            self.store = Store()
             self.service = self.new_service()
             self.grant(news=True)
             if error == "invalid_json":
@@ -536,21 +530,26 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("통계 전용", embed.footer.text)
             self.assertNotIn("secret", str(embed.to_dict()))
 
-    async def test_damaged_unknown_or_missing_store_stays_closed(self):
-        for filename, data in (("missing",None),("corrupt",b"unreadable"),("empty",b"")):
-            path = self.store.path.parent / filename
-            if data is not None:
-                path.write_bytes(data)
-            self.service.store = Store(path)
-            with self.assertRaises(sqlite3.Error):
-                await self.service.publish(self.guild, "2026-12")
-            if data is None:
-                self.assertFalse(path.exists())
-            else:
-                self.assertEqual(path.read_bytes(), data)
-                with self.assertRaises(FileExistsError):
-                    self.service.store.initialize()
-        self.channels[12].send.assert_not_awaited()
+    async def test_fresh_process_resets_consent_issues_limits_and_card_ids(self):
+        self.grant()
+        self.grant(news=True)
+        self.store.record_post(1, 8, 9, 13, 300, 0, True)
+        self.store.daily_attempt(1, "2027-01-01", 0, 1)
+        self.store.reserve_news(1, "2026-12", 12, 0, preview=True, manual=True)
+        await self.service.publish(self.guild, "2026-12")
+        self.store = Store()
+        self.service = self.new_service()
+        self.assertFalse(self.store.consents(1, "profile"))
+        self.assertFalse(self.store.consents(1, "news"))
+        self.assertFalse(self.store.posts(1, 8))
+        self.assertIsNone(self.store.news(1))
+        self.store.gate(1, [("target", 8, 60)], 5)
+        self.store.daily_attempt(1, "2027-01-01", 5, 1)
+        self.store.reserve_news(1, "2026-12", 12, 5, preview=True, manual=True)
+        await self.service.news_command(self.ctx, "상태")
+        self.assertIn("재시작", self.ctx.reply.await_args.args[0])
+        with self.assertRaisesRegex(Unavailable, "동의"):
+            await self.service.profile(self.ctx, "<@8>")
         self.generate.assert_not_awaited()
 
     async def test_admin_and_button_owner_rechecked(self):

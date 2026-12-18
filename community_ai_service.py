@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 import re
-import sqlite3
 
 import discord
 
@@ -34,8 +33,6 @@ def now():
 def failure(error):
     if isinstance(error, Unavailable):
         return error.code, str(error)
-    if isinstance(error, sqlite3.Error):
-        return "storage", "AI 저장소를 확인할 수 없어요. 운영자에게 알려 주세요."
     if isinstance(error, discord.Forbidden):
         return "forbidden", "Discord 접근 권한을 확인해 주세요."
     if isinstance(error, discord.NotFound):
@@ -75,7 +72,6 @@ class CommunityAI:
         self.generating = False
         self.history_slots = asyncio.Semaphore(2)
         self.scheduler = None
-        self.recovered = set()
         self.retained = None
 
     def channels(self, guild, scope):
@@ -191,7 +187,7 @@ class CommunityAI:
                                        ("target", target, self.config.target)], end.timestamp())
             grants = self.store.consents(guild.id, "profile", target)
             if target not in grants:
-                raise Unavailable("consent_denied", "해당 회원은 아직 AI 분석에 동의하지 않았어요. 본인이 !AI동의 분석으로 설정할 수 있어요.")
+                raise Unavailable("consent_denied", "해당 회원이 직접 !AI동의 분석을 입력해 주세요. 봇을 재시작하면 다시 동의해야 해요.")
             member = await guild.fetch_member(target)
             if member.guild.id != guild.id or member.bot:
                 raise Unavailable("invalid_member", USAGE)
@@ -240,30 +236,30 @@ class CommunityAI:
             notice = (f"**{selected} 참여 동의**\n지정 공개 채널에서 동의한 시점 이후 직접 쓴 대화의 정제 표본을 "
                       f"Google Gemini에 보냅니다. 회원 카드는 최근 {self.config.days}일, 신문은 지난달을 다룹니다. "
                       "다른 회원도 카드를 요청할 수 있고 결과는 지정 채널에 공개됩니다. 자동 마스킹에는 한계가 있습니다. "
-                      "!AI철회 분석/신문/전체로 철회할 수 있습니다. 동의하려면 60초 안에 확인을 눌러 주세요.")
+                      "봇을 재시작하면 동의가 초기화됩니다. !AI철회 분석/신문/전체로 철회할 수 있습니다. 동의하려면 60초 안에 확인을 눌러 주세요.")
             if not await confirmation(ctx, notice):
                 return
             public_channel(guild, ctx.channel.id, ctx.author, self.forbidden, output=True)
         self.store.consent(guild.id, ctx.author.id, scopes, now().timestamp(), enable)
         self.invalidate(guild.id)
         if enable:
-            await reply(ctx, "선택한 범위에 본인 동의를 저장했어요.")
+            await reply(ctx, "참여에 동의했어요. 봇을 재시작하면 다시 동의해 주세요.")
             return
         remaining = 0
         if "profile" in scopes:
             for channel_id, message_id in self.store.posts(guild.id, ctx.author.id):
                 try:
-                    channel = guild.get_channel(int(channel_id)) or await guild.fetch_channel(int(channel_id))
+                    channel = guild.get_channel(channel_id) or await guild.fetch_channel(channel_id)
                     if channel.guild.id != guild.id:
                         raise Unavailable("channel_access", CHANGED)
-                    await channel.get_partial_message(int(message_id)).delete()
+                    await channel.get_partial_message(message_id).delete()
                 except discord.NotFound:
                     pass
                 except (discord.HTTPException, TimeoutError, Unavailable):
                     remaining += 1
                     continue
                 self.store.forget_post(guild.id, ctx.author.id, channel_id, message_id)
-        await reply(ctx, f"철회했어요. 삭제를 확인하지 못한 최근 카드 {remaining}개. 남은 카드나 오래된 카드는 운영자에게 "
+        await reply(ctx, f"철회했어요. 삭제를 확인하지 못한 최근 카드 {remaining}개. 남은 카드나 재시작 전 카드는 운영자에게 "
                     "삭제를 요청해 주세요. 이미 전송된 외부 요청과 캡처는 회수할 수 없어요.")
 
     @staticmethod
@@ -271,36 +267,35 @@ class CommunityAI:
         if not guild or not is_admin_authorized(actor, guild):
             raise Unavailable("admin_only", "서버 소유자 또는 등록된 파딱만 신문을 운영할 수 있어요.")
 
-    async def recover(self, guild):
-        if guild.id in self.recovered:
-            return
-        rows = self.store.recover(guild.id, now().timestamp())
-        self.recovered.add(guild.id)
-        for row in rows:
-            try:
-                channel = public_channel(guild, int(row["channel"]), None, self.forbidden)
-                async with asyncio.timeout(self.config.history_timeout), self.history_slots:
-                    async for message in channel.history(limit=200):
-                        if message.author.id == self.bot.user.id and any(
-                            (e.footer.text or "").splitlines()[-1:] == [issue_key(row["period"])]
-                            for e in message.embeds):
-                            self.store.transition(guild.id, row["period"], "uncertain", "published",
-                                                  now().timestamp(), message=message.id)
-                            break
-            except (Unavailable, discord.HTTPException, TimeoutError):
-                self.metric("community_news_recovery_held")
+    async def existing_issue(self, channel, period):
+        """A restart clears reservations, so also check recent posts by this bot."""
+        async with asyncio.timeout(self.config.history_timeout), self.history_slots:
+            async for message in channel.history(limit=200):
+                if message.author.id == self.bot.user.id and any(
+                    (e.footer.text or "").splitlines()[-1:] == [issue_key(period)] for e in message.embeds
+                ):
+                    return message.id
+        return None
 
     async def publish(self, guild, period, actor=None, preview=False):
         cfg = self.channels(guild, "news")
         start, end = month(now(), period)
         if actor:
             self.admin(actor, guild)
-        await self.recover(guild)
         with self.job(guild, cfg, cfg.news, ("news", period)) as job:
             self.store.reserve_news(guild.id, period, cfg.news, now().timestamp(), preview=preview, manual=actor is not None)
             state = "reserved"
             try:
-                channels, _ = self.routes(guild, cfg, actor, cfg.news)
+                channels, out = self.routes(guild, cfg, actor, cfg.news)
+                if not preview:
+                    existing = await self.existing_issue(out, period)
+                    if existing is not None:
+                        self.store.transition(guild.id, period, state, "published", now().timestamp(), message=existing)
+                        if actor:
+                            raise Unavailable("duplicate", "게시 채널에 이미 발행된 호예요.")
+                        return
+                    job.check()
+                    channels, _ = self.routes(guild, cfg, actor, cfg.news)
                 grants = self.store.consents(guild.id, "news")
                 stats = await self.history(channels, start, end, grants, None)
                 encoded, samples = payload(stats, period, False)
@@ -330,7 +325,7 @@ class CommunityAI:
                     if not ai:
                         self.metric("community_news_stats_only")
             except Exception as error:
-                if not preview:
+                if not preview and self.store.news(guild.id, period)["status"] == state:
                     self.store.transition(guild.id, period, state, "held" if state == "reserved" else "uncertain",
                                           now().timestamp(), error=failure(error)[0])
                 raise
@@ -347,15 +342,16 @@ class CommunityAI:
             await reply(ctx, "이 서버의 도리일보는 비활성 상태예요.")
             return
         cfg = self.channels(guild, "news")
-        await self.recover(guild)
         if args == ["상태"]:
             row = self.store.news(guild.id)
-            status = f"{row['period']} {row['status']} ({row['error'] or '정상'})" if row else "기록 없음"
+            labels = {"reserved": "준비 중", "sending": "전송 중", "published": "발행 완료",
+                      "held": "발행 보류", "uncertain": "전송 여부 확인 필요"}
+            status = f"{row['period']} {labels[row['status']]}" if row else "기록 없음"
             last = self.store.latest_published(guild.id) or "없음"
-            await reply(ctx, f"도리일보 활성 · 원본 {', '.join(map(str,cfg.sources))} · 게시 {cfg.news}\n"
+            await reply(ctx, f"도리일보 · 원본 {', '.join(f'<#{i}>' for i in cfg.sources)} → 게시 <#{cfg.news}>\n"
                         f"다음 정기 발행 {next_schedule(now(), self.config):%Y-%m-%d %H:%M} KST\n"
                         f"마지막 발행호 {last} · 최근 처리 {status}\n"
-                        "sending/uncertain이면 게시 채널에서 ‘도리일보 · YYYY-MM’ 푸터를 확인해 주세요. 자동 재발송은 중지됩니다.")
+                        "봇을 재시작하면 동의와 발행 기록이 초기화돼요. 수동 발행 전 게시 채널을 확인해 주세요.")
             return
         if len(args) > 2 or args[0] not in ("미리보기", "발행"):
             raise Unavailable("usage", NEWS_HELP)
@@ -364,7 +360,6 @@ class CommunityAI:
         self.routes(guild, cfg, actor, cfg.news)
         preview = args[0] == "미리보기"
         if not preview:
-            self.store.consents(guild.id, "news")
             row = self.store.news(guild.id, period)
             if row and row["status"] != "held":
                 raise Unavailable("duplicate", "이미 처리된 호예요. !신문 상태를 확인해 주세요.")
@@ -374,11 +369,7 @@ class CommunityAI:
         await reply(ctx, "미리보기를 본인 DM으로 보냈어요." if preview else "지정 채널에 발행했어요.")
 
     async def tick(self):
-        try:
-            self.maintenance()
-        except sqlite3.Error:
-            LOG.warning("event=community_maintenance reason=storage")
-            return
+        self.maintenance()
         if not self.config.news:
             return
         for gid, cfg in self.config.guilds.items():
@@ -388,7 +379,6 @@ class CommunityAI:
             try:
                 at = now()
                 activated = self.store.activate(gid, at.timestamp())
-                await self.recover(guild)
                 period = month(at)[0].strftime("%Y-%m")
                 if scheduled(at, activated, self.config) and not self.store.news(gid, period):
                     await self.publish(guild, period)
