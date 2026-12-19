@@ -1,4 +1,4 @@
-"""Offline contract tests for the two opt-in community features."""
+"""Offline contract tests for public chat news and opt-in member cards."""
 import ast
 import asyncio
 from contextlib import asynccontextmanager
@@ -164,9 +164,9 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
                                     webhook_id=None, is_system=lambda: False, reference=None, mentions=[], role_mentions=[],
                                     channel_mentions=[], message_snapshots=[]))
 
-    def grant(self, news=False):
+    def grant(self):
         for uid in (8, 9):
-            self.store.consent(1, uid, ["news" if news else "profile"], START.timestamp(), True)
+            self.store.set_profile_consent(1, uid, START.timestamp(), True)
 
     async def test_profile_and_self_mention(self):
         self.chat(8)
@@ -197,24 +197,38 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.author = self.user
         await self.service.consent(self.ctx, "분석", False)
         self.channels[13].get_partial_message.return_value.delete.assert_awaited_once()
-        self.assertFalse(self.store.consents(1, "profile", 8))
+        self.assertIsNone(self.store.profile_grant(1, 8))
         self.assertFalse(self.store.posts(1, 8))
 
     async def test_consent_confirmation_subject_and_timestamp(self):
         with patch("community_ai_service.confirmation", AsyncMock(return_value=False)):
             await self.service.consent(self.ctx, "전체", True)
-        self.assertFalse(self.store.consents(1, "profile"))
+        self.assertIsNone(self.store.profile_grant(1, 9))
         with patch("community_ai_service.confirmation", AsyncMock(return_value=True)) as confirm:
-            await self.service.consent(self.ctx, "전체", True)
+            await self.service.consent(self.ctx, "분석", True)
             self.assertIn("Gemini", confirm.await_args.args[1])
             self.assertIn("재시작", confirm.await_args.args[1])
-        self.assertEqual(self.store.consents(1, "profile"), {9:NOW.timestamp()})
-        self.assertEqual(self.store.consents(1, "news"), {9:NOW.timestamp()})
-        self.store.consent(1,9,["news"],0,True)
-        self.assertEqual(self.store.consents(1,"news"), {9:NOW.timestamp()})
-        self.store.consent(1,9,["news"],0,False)
-        self.store.consent(1,9,["news"],NOW.timestamp()+500,True)
-        self.assertEqual(self.store.consents(1,"news"), {9:NOW.timestamp()+500})
+            self.assertNotIn("신문", confirm.await_args.args[1])
+            with patch("community_ai_service.now", return_value=NOW+timedelta(seconds=500)):
+                await self.service.consent(self.ctx, "전체", True)
+                self.assertEqual(self.store.profile_grant(1, 9), NOW.timestamp())
+                self.assertIsNone(self.store.profile_grant(1, 8))
+                await self.service.consent(self.ctx, "전체", False)
+                self.assertIsNone(self.store.profile_grant(1, 9))
+                await self.service.consent(self.ctx, "분석", True)
+                self.assertEqual(self.store.profile_grant(1, 9), NOW.timestamp()+500)
+
+    async def test_old_news_commands_only_explain_public_chat_use(self):
+        with patch("community_ai_service.confirmation", AsyncMock()) as confirm:
+            await self.service.consent(self.ctx, "신문", True)
+            self.assertIsNone(self.store.profile_grant(1, 9))
+            self.grant()
+            await self.service.consent(self.ctx, "신문", False)
+            self.assertEqual(self.store.profile_grant(1, 9), START.timestamp())
+            confirm.assert_not_awaited()
+        for call in self.ctx.reply.await_args_list:
+            self.assertIn("별도 동의 없이", call.args[0])
+            self.assertIn("Google Gemini", call.args[0])
 
     async def test_denied_consent_reads_no_history(self):
         await self.service.dispatch(self.ctx, self.service.profile, "<@8>")
@@ -259,6 +273,9 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_not_awaited()
 
     async def test_boundaries_filtering_and_grants(self):
+        with self.assertRaises(Unavailable):
+            await collect([self.channels[11]], START, NOW, self.config, target=8)
+        self.channels[11].history.assert_not_called()
         self.chat(8)
         self.messages.append(self.messages[0])
         self.messages[2].webhook_id = 7
@@ -267,10 +284,10 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.messages[5].content = "https://example.com"
         self.messages[6].created_at = NOW
         self.messages[7].is_system = lambda: True
-        stats = await collect([self.channels[11]], START, NOW, {8:START.timestamp()}, 8, self.config)
+        stats = await collect([self.channels[11]], START, NOW, self.config, target=8, granted_at=START.timestamp())
         self.assertEqual(stats.total, 2)
         self.assertEqual(len(stats.samples), 2)
-        stats = await collect([self.channels[11]], START, NOW, {8:START.timestamp()+1}, 8, self.config)
+        stats = await collect([self.channels[11]], START, NOW, self.config, target=8, granted_at=START.timestamp()+1)
         self.assertEqual(stats.total, 1)
 
     async def test_cooldowns_after_restart_and_guild_isolation(self):
@@ -284,7 +301,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Unavailable):
             self.store.gate(1, [("requester", 9, 600)], NOW.timestamp()+61)
         self.store.gate(2, [("target", 8, 86400)], NOW.timestamp()+61)
-        self.assertFalse(self.store.consents(2, "profile"))
+        self.assertIsNone(self.store.profile_grant(2, 8))
         self.generate.assert_awaited_once()
 
     async def test_daily_attempts_include_failed_ai(self):
@@ -328,7 +345,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
                 elif mutation == "delete":
                     self.service.invalidate(1, 11)
                 elif mutation == "withdraw":
-                    self.store.consent(1, 8, ["profile"], NOW.timestamp(), False)
+                    self.store.set_profile_consent(1, 8, NOW.timestamp(), False)
                 else:
                     self.channels[11].overwrites = {object():discord.PermissionOverwrite(view_channel=False)}
                 return json.dumps(PROFILE)
@@ -359,7 +376,6 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_private_once_then_manual_publication(self):
         self.chat(10, news=True)
-        self.grant(news=True)
         self.generate.return_value = json.dumps(NEWS)
         await self.service.news_command(self.ctx, "미리보기 2026-12")
         self.assertIsNone(self.store.news(1,"2026-12"))
@@ -382,15 +398,46 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         for phrase in ("적격", "입력 표본", "공개 채널", "조회 완료", "이달의 이야기 1", "미만", "통계 전용"):
             self.assertNotIn(phrase, str(card.to_dict()))
 
-    async def test_news_aggregates_nonparticipants_but_never_transmits_their_text(self):
+    async def test_news_uses_both_authors_even_before_or_without_profile_consent(self):
         self.chat(10, news=True)
-        self.store.consent(1, 8, ["news"], START.timestamp(), True)
+        self.store.set_profile_consent(1, 8, NOW.timestamp(), True)
+        self.generate.return_value = json.dumps(NEWS)
         await self.service.publish(self.guild, "2026-12")
-        self.generate.assert_not_awaited()
+        self.generate.assert_awaited_once()
+        data = json.loads(self.generate.await_args.args[0])
+        self.assertEqual(set(data), {"period", "sample_count", "messages"})
+        self.assertCountEqual(data["messages"], [excerpt(text, 180) for text in TEXTS])
         card = self.channels[12].send.await_args.kwargs["embed"]
-        self.assertIn("10개", card.fields[0].value)
-        self.assertNotIn("명이", card.fields[0].value)
-        self.assertNotIn("AI", card.footer.text)
+        self.assertEqual(card.title, NEWS["headline"])
+
+    async def test_profile_withdrawal_does_not_interrupt_news(self):
+        self.chat(10, news=True)
+        self.grant()
+
+        async def withdraw(*args, **kwargs):
+            await self.service.consent(self.ctx, "분석", False)
+            return json.dumps(NEWS)
+
+        self.generate.side_effect = withdraw
+        row = await self.service.publish(self.guild, "2026-12")
+        self.assertIsNone(self.store.profile_grant(1, 9))
+        self.assertEqual(row["status"], "published")
+        for channel in self.channels.values():
+            self.assertEqual(channel.send.await_args.kwargs["embed"].title, NEWS["headline"])
+
+    async def test_news_rechecks_selected_messages_without_profile_consent(self):
+        self.chat(10, news=True)
+
+        async def edit(*args, **kwargs):
+            self.messages[0].content = "메시지 수정"
+            return json.dumps(NEWS)
+
+        self.generate.side_effect = edit
+        with self.assertRaises(Unavailable):
+            await self.service.publish(self.guild, "2026-12")
+        self.generate.assert_awaited_once()
+        for channel in self.channels.values():
+            channel.send.assert_not_awaited()
 
     async def test_preview_dm_failure_never_sends_public_result(self):
         self.owner.send.side_effect = TimeoutError()
@@ -432,8 +479,6 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             source = gid * 100 + 1
             configs[gid] = Channels((source,), True, ())
             self.store.activate(gid, START.timestamp())
-            for uid in (8, 9):
-                self.store.consent(gid, uid, ["news"], START.timestamp(), True)
             messages = [NS(id=gid*1000+i, author=NS(id=8+i%2, bot=False), content=topic+" "+txt,
                            created_at=START + timedelta(days=i), is_system=lambda: False, webhook_id=None,
                            reference=None, mentions=[], role_mentions=[], channel_mentions=[], message_snapshots=[])
@@ -506,7 +551,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["messages"], {11:800, 12:4, 13:800})
         self.assertEqual(row["status"], "published")
 
-    async def test_confirmed_audience_cannot_expand_and_withdrawal_stops_delivery(self):
+    async def test_confirmed_audience_cannot_expand_and_source_change_stops_delivery(self):
         self.guild.text_channels.pop()
         async def expand(*args):
             self.guild.text_channels.append(self.channels[13])
@@ -514,12 +559,10 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         with patch("community_ai_service.confirmation", side_effect=expand), self.assertRaises(Unavailable):
             await self.service.news_command(self.ctx, "발행")
         self.channels[11].send.assert_not_awaited()
-        self.grant(news=True)
-        async def withdraw(**kwargs):
-            self.store.consent(1, 9, ["news"], 0, False)
-            self.service.invalidate(1)
+        async def source_change(**kwargs):
+            self.service.invalidate(1, 11)
             return self.channels[11].send.return_value
-        self.channels[11].send.side_effect = withdraw
+        self.channels[11].send.side_effect = source_change
         with self.assertRaises(Unavailable):
             await self.service.publish(self.guild, "2026-12")
         self.channels[11].send.return_value.delete.assert_awaited_once()
@@ -585,12 +628,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.latest_published(1), "2026-12")
         self.channels[12].send.assert_awaited_once()
 
-    async def test_held_retry_keeps_ai_budget_and_consent_snapshot(self):
-        self.grant(news=True)
-        snapshot = self.store.consents(1, "news")
-        self.store.consent(1, 8, ["news"], 0, False)
-        self.assertIn(8, snapshot)
-        self.assertNotIn(8, self.store.consents(1, "news"))
+    async def test_held_retry_keeps_ai_budget(self):
         self.store.reserve_news(1, "2026-12", (12,), 0, preview=False, manual=False)
         self.assertTrue(self.store.use_news_ai(1, "2026-12"))
         self.store.transition(1, "2026-12", "reserved", "held", 1)
@@ -620,7 +658,6 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return json.dumps(NEWS)
         self.chat(10, news=True)
-        self.grant(news=True)
         self.generate.side_effect = delay
         task = asyncio.create_task(self.service.tick())
         await asyncio.wait_for(entered.wait(), 2)
@@ -644,7 +681,6 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_provider_errors_and_invalid_json_fall_back_without_retry(self):
         self.chat(10, news=True)
-        self.grant(news=True)
         for error in ("authentication","quota","timeout","model_unavailable","server","invalid_json"):
             if error == "invalid_json":
                 self.generate.side_effect = None
@@ -654,7 +690,6 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             before = self.generate.await_count
             self.store = Store()
             self.service = self.new_service()
-            self.grant(news=True)
             if error == "invalid_json":
                 await self.service.publish(self.guild, "2026-12")
             else:
@@ -670,15 +705,13 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fresh_process_resets_consent_issues_limits_and_card_ids(self):
         self.grant()
-        self.grant(news=True)
         self.store.record_post(1, 8, 9, 13, 300, 0, True)
         self.store.daily_attempt(1, "2027-01-01", 0, 1)
         self.store.reserve_news(1, "2026-12", (12,), 0, preview=True, manual=True)
         await self.service.publish(self.guild, "2026-12")
         self.store = Store()
         self.service = self.new_service()
-        self.assertFalse(self.store.consents(1, "profile"))
-        self.assertFalse(self.store.consents(1, "news"))
+        self.assertIsNone(self.store.profile_grant(1, 8))
         self.assertFalse(self.store.posts(1, 8))
         self.assertIsNone(self.store.news(1))
         self.store.gate(1, [("target", 8, 60)], 5)
@@ -686,6 +719,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.store.reserve_news(1, "2026-12", (12,), 5, preview=True, manual=True)
         await self.service.news_command(self.ctx, "상태")
         self.assertIn("재시작", self.ctx.reply.await_args.args[0])
+        self.assertIn("별도 동의 없이", self.ctx.reply.await_args.args[0])
         with self.assertRaisesRegex(Unavailable, "동의"):
             await self.service.profile(self.ctx, "<@8>")
         self.generate.assert_not_awaited()
