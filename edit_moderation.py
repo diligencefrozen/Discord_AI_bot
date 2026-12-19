@@ -597,21 +597,52 @@ class EditModerationService:
 
     def status_text(self, guild_id: int | None = None) -> str:
         stats = self.status if guild_id is None else self.guild_status.get(guild_id, ScanStatus())
-        def timestamp(value: datetime | None) -> str:
-            return value.astimezone(timezone(timedelta(hours=9))).strftime("%m-%d %H:%M KST") if value else "없음"
-        started, finished = timestamp(stats.last_started), timestamp(stats.last_finished)
-        next_run = timestamp(stats.next_run_at or self.status.next_run_at)
-        return ("🛡️ 검열 상태\n"
-                f"수정 메시지 검열: {'활성' if self.config.enabled else '사용 안 함'} · {self.last_event_code}\n"
-                f"백스캔: {'사용' if self.config.scan_enabled and self.config.enabled else '사용 안 함'}"
-                f" · {self.config.interval_hours:g}시간 간격 / 생성 후 {self.config.lookback_hours:g}시간 범위\n"
-                f"마지막 완료: {finished} · {'검사 중' if stats.scan_in_progress else '중단됨' if stats.interrupted else '대기'}\n"
-                f"최근 시작: {started} · 다음 예정: {next_run}\n"
-                f"검사 {stats.messages_examined} · 수정 {stats.edits_seen} · 위반 {stats.violations_found} · 삭제 {stats.deleted}\n"
-                f"부분 채널 {stats.partial_window} · 권한 제한 {stats.forbidden} · 제외 {stats.excluded}"
-                f" · 속도 제한 {stats.rate_limited} · 이력 면제 불명 {stats.historical_exemption_unknown} · 오류 {stats.errors}\n"
-                "재시작 시 검사 상태·중복/면제 기록 초기화. 비공개 채널 내용은 표시하지 않습니다.\n"
-                "조회는 생성 시각 기준: 오프라인 중 96시간보다 오래된 글의 수정은 탐지를 보장하지 않습니다.")
+        if not self.config.enabled:
+            return "**🛡️ 수정 검열** · 꺼짐"
+        if not self.config.scan_enabled:
+            return "**🛡️ 수정 검열** · 실시간만 켜짐"
+
+        def duration(hours: float) -> str:
+            return f"{hours / 24:g}일" if hours % 24 == 0 else f"{hours:g}시간"
+
+        def stamp(value: datetime) -> str:
+            return value.astimezone(timezone(timedelta(hours=9))).strftime("%m/%d %H:%M")
+
+        interval = duration(self.config.interval_hours)
+        window = duration(self.config.lookback_hours)
+        state = "켜짐"
+        if stats.scan_in_progress:
+            state = "검사 중"
+        elif stats.interrupted:
+            state = "정기 검사 중단"
+        elif not stats.last_started:
+            state = "첫 검사 대기 중"
+        lines = [f"**🛡️ 수정 검열** · {state}", f"{interval}마다 최근 {window}치 검사"]
+        times = []
+        if stats.last_finished:
+            times.append(f"완료 {stamp(stats.last_finished)}")
+        elif stats.last_started:
+            times.append(f"시작 {stamp(stats.last_started)}")
+        next_run = stats.next_run_at or self.status.next_run_at
+        if next_run and not stats.scan_in_progress:
+            times.append(f"다음 검사 {stamp(next_run)}")
+        if times:
+            lines.append(" · ".join(times) + " (한국 시간)")
+        if stats.messages_examined:
+            result = f"{stats.messages_examined:,}건 확인 · 수정 {stats.edits_seen:,}건"
+            if stats.violations_found or stats.deleted:
+                result += f" · 위반 {stats.violations_found:,}건 · 삭제 {stats.deleted:,}건"
+            else:
+                result += " · 위반 없음"
+            lines.append(result)
+        issues = [f"{name} {count}건" for name, count in (
+            ("권한 부족", stats.forbidden), ("요청 제한", stats.rate_limited), ("오류", stats.errors)
+        ) if count]
+        if stats.partial_window:
+            issues.append(f"일부만 확인한 채널 {stats.partial_window}개")
+        if issues:
+            lines.append("⚠️ " + " · ".join(issues))
+        return "\n".join(lines)
 
 
 __all__ = ["PolicyViolation", "evaluate_policy", "EditModerationConfig", "EditModerationService", "ScanStatus"]

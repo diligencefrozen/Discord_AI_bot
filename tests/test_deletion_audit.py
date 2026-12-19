@@ -412,7 +412,7 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resolver_id_mismatch_cannot_send_to_another_same_guild_channel(self):
         self.destination.id = 999
-        self.assertEqual((await self.service.send_test(1))["reason"], "destination_id_mismatch")
+        self.assertEqual((await self.service.refresh_diagnostics(1))["reason"], "destination_id_mismatch")
         self.assertFalse(self.service.can_track_source(self.source))
         await self.service.on_message_delete(message())
         self.destination.send.assert_not_awaited()
@@ -446,23 +446,12 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-sensitive-content", str(status))
         self.assertNotIn("channel-11", str(status))
 
-    async def test_test_card_sends_once_to_existing_destination_without_original(self):
-        result = await self.service.send_test(self.source.guild)
-        self.assertEqual((result["result"], result["reason"]), ("ready", "test_sent"))
-        self.destination.send.assert_awaited_once()
-        embed = self.destination.send.call_args.kwargs["embed"]
-        self.assertIn("테스트", embed.title)
-        self.assertEqual(self.destination.send.call_args.kwargs["allowed_mentions"].to_dict()["parse"], [])
-        status = self.service.diagnostics(1)
-        self.assertIsNotNone(status["last_test"])
-        self.assertIsNone(status["last_success"])
-        self.assertEqual(status["sent_full"], 0)
-        self.assertFalse(result["deletion_pipeline_verified"])
-
-    async def test_test_card_missing_permissions_fails_without_send(self):
+    async def test_diagnostics_check_permissions_without_sending_any_card(self):
+        self.assertEqual((await self.service.refresh_diagnostics(1))["reason"], "ready")
+        self.assertFalse(hasattr(self.service, "send_test"))
         self.destination.permissions_for.side_effect = None
         self.destination.permissions_for.return_value = permissions(view_channel=True, send_messages=True)
-        result = await self.service.send_test(1)
+        result = await self.service.refresh_diagnostics(1)
         self.assertEqual(result["reason"], "destination_bot_embed_links")
         self.destination.send.assert_not_awaited()
 
@@ -492,7 +481,7 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
         self.channels[21] = other
         service.routes[13] = 21
         self.assertIsNone(service.destination_for(1, 12))
-        self.assertEqual((await service.send_test(1))["reason"], "destination_ambiguous")
+        self.assertEqual((await service.refresh_diagnostics(1))["reason"], "destination_ambiguous")
         self.destination.send.assert_not_awaited()
 
     async def test_disabled_public_log_preserves_delete_enforcement(self):
@@ -502,7 +491,7 @@ class PublicServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await service.delete(target, reason="profanity"))
         target.delete.assert_awaited_once()
         self.destination.send.assert_not_awaited()
-        self.assertEqual((await service.send_test(1))["reason"], "disabled")
+        self.assertEqual((await service.refresh_diagnostics(1))["reason"], "disabled")
 
     async def test_edit_and_history_metadata_are_separate_from_exact_body_and_reason(self):
         for index, trigger in enumerate(("message_edit", "history_scan"), 100):

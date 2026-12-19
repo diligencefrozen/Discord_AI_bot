@@ -629,8 +629,8 @@ class DeletionAuditService:
         return self._stats.setdefault(guild_id, {
             "sent": 0, "failures": 0, "sent_full": 0, "sent_metadata_only": 0,
             "sent_restricted": 0, "failed": 0, "skipped": 0, "dropped": 0,
-            "last_success": None, "last_full": None, "last_test": None,
-            "test_result": "not_tested", "last_reason": None, "last_stage": None,
+            "last_success": None, "last_full": None,
+            "last_reason": None, "last_stage": None,
             "last_decision": None, "reasons": Counter(),
             "public_deletion_status": "check_required", "latest_public_outcome": None,
             "last_permission_reason": None, "last_permission_stage": None,
@@ -935,66 +935,12 @@ class DeletionAuditService:
                 "sent": stats["sent"], "failures": stats["failures"],
                 **{name: stats[name] for name in ("sent_full", "sent_metadata_only", "sent_restricted", "failed", "skipped", "dropped")},
                 "last_full": stats["last_full"], "last_full_success": stats["last_full"],
-                "last_test": stats["last_test"], "test_result": stats["test_result"],
                 "last_stage": stats["last_stage"], "last_decision": stats["last_decision"],
                 "last_permission_reason": stats["last_permission_reason"], "last_permission_stage": stats["last_permission_stage"],
                 "public_deletion_status": stats["public_deletion_status"],
                 "latest_public_outcome": stats["latest_public_outcome"],
                 "last_success": stats["last_success"], "last_reason": stats["last_reason"],
                 "reason_counts": dict(stats["reasons"])}
-
-    async def send_test(self, guild_or_id: Any) -> dict[str, Any]:
-        """Send one synthetic card to this guild's existing destination only."""
-        if hasattr(guild_or_id, "guild"):
-            guild_or_id = guild_or_id.guild
-        status = self.diagnostics(guild_or_id)
-        guild_id = getattr(guild_or_id, "id", guild_or_id)
-
-        def result(reason: str, *, sent: bool = False) -> dict[str, Any]:
-            stats = self._stat(guild_id)
-            stats["test_result"] = reason
-            stats["last_test"] = self._observation_time()
-            return {**self.diagnostics(guild_or_id), "result": "ready" if sent else "failed",
-                    "reason": reason, "deletion_pipeline_verified": False}
-
-        if not self.enabled:
-            return result("disabled")
-        destination_ids = await self._async_destination_ids(guild_id)
-        if len(destination_ids) != 1:
-            reason = "destination_ambiguous" if destination_ids else status["reason"]
-            if reason == "ready":
-                reason = "destination_missing"
-            return result(reason)
-        destination_id = next(iter(destination_ids))
-        destination = await self._resolve_channel(destination_id)
-        if getattr(destination, "id", None) != destination_id:
-            return result("destination_id_mismatch")
-        if getattr(getattr(destination, "guild", None), "id", None) != guild_id:
-            return result("destination_guild_mismatch")
-        try:
-            bot_member = await self._bot_member(destination.guild)
-            if bot_member is None:
-                return result("bot_member_unavailable")
-            perms = destination.permissions_for(bot_member)
-            for required in ("view_channel", "send_messages", "embed_links"):
-                if getattr(perms, required, None) is not True:
-                    return result("destination_bot_" + required)
-        except Exception:
-            return result("destination_permissions_unavailable")
-        embed = discord.Embed(title="🧪 삭제 로그 전송 테스트", description=(
-            "기존 공용 기록 채널 전송 확인입니다.\n실제 사용자 원문·파일은 포함하지 않습니다.\n"
-            "실제 삭제 파이프라인은 별도 일반 삭제·자동 검열로 확인해야 합니다.\n"
-            f"확인 시각: {self._observation_time().astimezone(KST):%Y-%m-%d %H:%M:%S} KST"), colour=0xED4245)
-        try:
-            await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-            self._record(guild_id, "test_sent")
-            return result("test_sent", sent=True)
-        except Exception as error:
-            reason = self._delivery_error(error)
-            self._stat(guild_id)["test_result"] = reason
-            self._record(guild_id, reason)
-            LOGGER.warning("event=deletion_audit_test result=failed reason=%s guild_id=%s", reason, guild_id)
-            return result(reason)
 
     @staticmethod
     def _delivery_error(error: Exception) -> str:

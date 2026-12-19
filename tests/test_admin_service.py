@@ -53,7 +53,8 @@ def context(actor_id=10):
     channel.overwrites_for.return_value = discord.PermissionOverwrite(send_messages=True, view_channel=True, add_reactions=False)
     channel.set_permissions = AsyncMock()
     interaction = SimpleNamespace(user=members[actor_id], guild=guild, channel=channel, data={},
-                                  response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock(),
+                                  edit_original_response=AsyncMock(),
+                                  response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock(), defer=AsyncMock(),
                                                            edit_message=AsyncMock(), send_modal=AsyncMock()),
                                   followup=SimpleNamespace(send=AsyncMock()))
     return interaction, target, members
@@ -255,8 +256,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nickname_before_after_validation_and_no_global_username_edits(self):
         request = await self.request("nickname", value="새 별명")
-        self.assertIn("변경 전 서버 별명: 기존 별명", request.preview)
-        self.assertIn("변경 후 서버 별명: 새 별명", request.preview)
+        self.assertIn("별명 기존 별명 → 새 별명", request.preview)
         await self.service.execute(self.interaction, request)
         self.target.edit.assert_awaited_once_with(nick="새 별명", reason="Doribot nickname; actor=10")
         for value in ("", "가" * 33):
@@ -265,7 +265,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ban_unban_and_kick_are_confirmed_permanent_native_actions(self):
         request = await self.request("ban", reason="sensitive reason")
-        self.assertIn("자동 해제 없음", request.preview)
+        self.assertIn("직접 해제", request.preview)
+        self.assertIn("기존 메시지는 남아요", request.preview)
         self.interaction.guild.ban.assert_not_awaited()
         await self.service.execute(self.interaction, request)
         self.interaction.guild.ban.assert_awaited_once_with(self.target, reason="Doribot ban; actor=10", delete_message_seconds=0)
@@ -318,6 +319,10 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         channel.edit = AsyncMock()
         self.interaction.channel = channel
         self.interaction.user = self.members[SPECIAL]
+        await admin.handle_admin_action(self.interaction, "admin:channel")
+        response = self.interaction.response.send_message.call_args
+        self.assertEqual([b.custom_id for b in response.kwargs["view"].children], ["admin:slowmode"])
+        self.assertNotIn("얼리기", response.args[0])
         self.members[99].guild_permissions.manage_threads = False
         with self.assertRaises(admin.AdminActionError) as caught:
             await self.request("slowmode", target_id=None, value=30)
@@ -385,8 +390,21 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, caught.exception.message)
         self.assertNotIn(secret, repr(self.service.audit))
         self.assertEqual(set(self.service.audit[0]), {"at", "actor_id", "guild_id", "target_id", "action", "result"})
-        self.assertIn("재시작 시 초기화", self.service.recent_log_text(100))
-        self.assertNotIn("discord_forbidden", self.service.recent_log_text(101))
+        text = self.service.recent_log_text(100)
+        self.assertIn("최근 1건 · 실패 1건", text)
+        self.assertIn("타임아웃 (실패) · <@10> → <@20>", text)
+        self.assertNotIn("discord_forbidden", text)
+        self.assertEqual(self.service.recent_log_text(101), "**📋 관리 기록**\n아직 기록이 없어요.")
+
+    async def test_recent_actions_are_one_line_each_newest_first(self):
+        for _ in range(15):
+            await self.service.execute(self.interaction, await self.request())
+        await self.service.execute(self.interaction, await self.request("lock", target_id=None))
+        lines = self.service.recent_log_text(100).splitlines()
+        self.assertEqual(len(lines), 16)
+        self.assertEqual(lines[0], "**📋 관리 기록** · 최근 15건")
+        self.assertIn("채팅 얼리기 · <@10> → <#200>", lines[1])
+        self.assertNotIn("완료", lines[2])
 
     async def test_audit_is_bounded_and_log_delivery_failure_does_not_reexecute(self):
         self.service = admin.AdminService(audit_limit=2)
@@ -417,6 +435,10 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         self.target.edit.assert_not_awaited()
         await confirm.confirm(self.interaction)
         self.target.edit.assert_awaited_once()
+        self.interaction.edit_original_response.assert_awaited_once()
+        result = self.interaction.edit_original_response.await_args.kwargs
+        self.assertIsNone(result["view"])
+        self.assertIn("완료", result["content"])
         self.assertTrue(self.interaction.response.send_message.call_args.kwargs["ephemeral"])
 
     async def test_component_modal_and_confirmation_recheck_actor_guild_and_auth(self):
@@ -498,8 +520,8 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.service.execute(self.interaction, request)
         text = await self.service.warning_text(self.interaction, 20)
         self.assertIn("경고 2회", text)
-        self.assertIn("조치자 ID `10`", text)
-        self.assertIn("최근 시각", text)
+        self.assertIn("<@10>", text)
+        self.assertIn("최근 경고", text)
         self.assertIn("재시작 시 초기화", text)
         self.assertNotIn("SECRET", repr(self.service._warnings))
         self.assertNotIn("SECRET", repr(self.service.audit))
@@ -550,9 +572,9 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         for action, after in (("lock", False), ("unlock", None)):
             with self.subTest(action=action):
                 request = await self.request(action, target_id=None)
-                self.assertIn("허용(True)", request.preview)
-                self.assertIn("역할의 명시적 쓰기 허용", request.preview)
-                self.assertIn("상속", request.preview)
+                self.assertIn("허용 →", request.preview)
+                self.assertIn("역할별 허용", request.preview)
+                self.assertIn("서버 설정을 따라요", request.preview)
                 await self.service.execute(self.interaction, request)
                 call = channel.set_permissions.call_args
                 self.assertIs(call.args[0], self.interaction.guild.default_role)
@@ -583,6 +605,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_current_channel_view_modal_and_execute_cannot_be_moved_to_another_channel(self):
         view = admin.AdminChannelView(self.interaction, self.service)
         self.assertEqual([item.custom_id for item in view.children], ["admin:slowmode", "admin:lock", "admin:unlock"])
+        self.assertEqual([item.label for item in view.children], ["슬로우모드", "채팅 얼리기", "채팅 녹이기"])
         await view.lock(self.interaction)
         modal = self.interaction.response.send_modal.call_args.args[0]
         self.assertEqual(modal.action, "lock")

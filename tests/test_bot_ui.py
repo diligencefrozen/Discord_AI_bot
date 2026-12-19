@@ -211,26 +211,28 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         for actor_id in (str(OLD_ADMIN), True, None, OLD_ADMIN + 1):
             self.assertFalse(bot_ui.is_admin_authorized(SimpleNamespace(id=actor_id), guild))
 
-    async def test_admin_panel_is_ephemeral_and_keeps_all_existing_action_ids(self):
+    async def test_admin_panel_is_private_and_groups_six_actions(self):
         target = interaction()
         await bot_ui.admin_panel_response(target)
         args = target.response.send_message.call_args
         self.assertTrue(args.kwargs["ephemeral"])
-        self.assertIn("파딱", args.args[0])
-        self.assertEqual([button.custom_id for button in args.kwargs["view"].children],
-                         ["admin:members", "admin:channel", "admin:rules", "admin:test", "admin:logs", "admin:settings",
-                          "admin:edit-status", "admin:deletion-test"])
+        buttons = args.kwargs["view"].children
+        self.assertEqual([button.custom_id for button in buttons],
+                         ["admin:members", "admin:channel", "admin:rules", "admin:edit-status",
+                          "admin:logs", "admin:settings"])
+        self.assertEqual([button.row for button in buttons], [0, 0, 1, 1, 2, 2])
+        self.assertNotIn("테스트", args.args[0] + "".join(button.label for button in buttons))
 
     async def test_new_admin_diagnostics_are_bound_private_callbacks(self):
         os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)
         service = AsyncMock()
         view = bot_ui.AdminPanelView(action_service=service, actor_id=NEW_ADMIN, guild_id=1)
-        for action_id in ("admin:edit-status", "admin:deletion-test"):
+        for action_id in ("admin:edit-status", "admin:settings"):
             target = interaction(NEW_ADMIN, action=action_id)
             await view._button_callback(target)
             service.assert_awaited_with(target, action_id)
         for actor in (10, 20):
-            target = interaction(actor, action="admin:deletion-test")
+            target = interaction(actor, action="admin:settings")
             await view._button_callback(target)
             self.assertTrue(target.response.send_message.call_args.kwargs["ephemeral"])
         self.assertEqual(service.await_count, 2)
@@ -317,13 +319,14 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
             await view._button_callback(target)
         service.assert_not_awaited()
 
-    async def test_bound_moderation_modal_rejects_other_admin_and_other_guild(self):
-        os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)
+    async def test_removed_admin_actions_do_not_open_modals_or_call_services(self):
         service = AsyncMock()
-        modal = bot_ui.ModerationTestModal(service, actor_id=10, guild_id=1)
-        modal.content = SimpleNamespace(value="test")
-        await modal.on_submit(interaction(NEW_ADMIN))
-        await modal.on_submit(interaction(10, 2))
+        panel = bot_ui.AdminPanelView(action_service=service)
+        for action in ("admin:test", "admin:deletion-test"):
+            target = interaction(action=action)
+            await panel._button_callback(target)
+            target.response.send_modal.assert_not_awaited()
+            self.assertTrue(target.response.send_message.call_args.kwargs["ephemeral"])
         service.assert_not_awaited()
 
     async def test_admin_service_error_is_private_and_does_not_expose_exception(self):
@@ -354,8 +357,8 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         view = bot_ui.ActiveRulesView(reversed(roots), page_size=20)
         self.assertEqual(len(view.roots), 69)
         self.assertEqual(len(view.pages), 4)
-        self.assertIn("✅ 활성화된 금칙어: 69개", view.content)
-        self.assertIn("📄 1 / 4 페이지", view.content)
+        self.assertIn("금칙어 69개", view.content)
+        self.assertIn("1 / 4 페이지", view.content)
         displayed = [line.removeprefix("• ") for page in view.pages for line in page.splitlines()]
         self.assertEqual(set(displayed), set(roots))
         self.assertEqual(len(displayed), len(set(roots)))
@@ -377,7 +380,7 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         target = interaction(action="admin:rules:next")
         await view._button_callback(target)
         self.assertEqual(view.page_index, 1)
-        self.assertIn("📄 2 / 3 페이지", target.response.edit_message.call_args.kwargs["content"])
+        self.assertIn("2 / 3 페이지", target.response.edit_message.call_args.kwargs["content"])
         await view._button_callback(target)
         self.assertEqual(view.page_index, 2)
         self.assertTrue(view.next_button.disabled)
@@ -392,51 +395,30 @@ class BotUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.page_index, 2)
         self.assertEqual(second.page_index, 0)
 
-    async def test_page_and_test_buttons_recheck_auth_after_configuration_changes(self):
+    async def test_pager_rechecks_auth_after_configuration_changes(self):
         os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)
-        service = AsyncMock()
-        view = bot_ui.ActiveRulesView([str(index) for index in range(50)], test_service=service)
+        view = bot_ui.ActiveRulesView([str(index) for index in range(50)])
         target = interaction(NEW_ADMIN, action="admin:rules:next")
         await view._button_callback(target)
         self.assertEqual(view.page_index, 1)
         os.environ["SPECIAL_ADMIN_GUILD_IDS"] = "99"
         await view._button_callback(target)
         self.assertEqual(view.page_index, 1)
-        target.data["custom_id"] = "admin:test"
-        await view._button_callback(target)
-        target.response.send_modal.assert_not_awaited()
-        service.assert_not_awaited()
         self.assertTrue(target.response.send_message.call_args.kwargs["ephemeral"])
 
-    async def test_modal_submission_rechecks_admin_permission(self):
-        os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)
-        service = AsyncMock()
-        view = bot_ui.ActiveRulesView(["병신"], test_service=service)
-        target = interaction(NEW_ADMIN, action="admin:test")
-        await view._button_callback(target)
-        modal = target.response.send_modal.call_args.args[0]
-        modal.content = SimpleNamespace(value="병12121신")
-        os.environ.pop("SPECIAL_ADMIN_USER_IDS")
-        await modal.on_submit(target)
-        service.assert_not_awaited()
-        self.assertTrue(target.response.send_message.call_args.kwargs["ephemeral"])
-
-    async def test_both_special_ids_and_owner_can_view_rules_and_test(self):
+    async def test_both_special_ids_and_owner_can_view_read_only_rules(self):
         os.environ["SPECIAL_ADMIN_USER_IDS"] = f"{OLD_ADMIN},{NEW_ADMIN}"
         for actor in (10, OLD_ADMIN, NEW_ADMIN):
             with self.subTest(actor=actor):
-                service = AsyncMock()
                 target = interaction(actor, action="admin:test")
-                await bot_ui.send_active_rules_response(target, ["병신", "word"], test_service=service)
+                await bot_ui.send_active_rules_response(target, ["병신", "word"])
                 args = target.response.send_message.call_args
                 self.assertTrue(args.kwargs["ephemeral"])
                 self.assertIn("2개", args.args[0])
                 view = args.kwargs["view"]
+                self.assertEqual([b.custom_id for b in view.children], ["admin:rules:previous", "admin:rules:next"])
                 await view._button_callback(target)
-                modal = target.response.send_modal.call_args.args[0]
-                modal.content = SimpleNamespace(value="병12121신")
-                await modal.on_submit(target)
-                service.assert_awaited_once_with(target, "병12121신")
+                target.response.send_modal.assert_not_awaited()
 
     async def test_active_rules_response_denies_unauthorized_dm_and_guild_scope(self):
         os.environ["SPECIAL_ADMIN_USER_IDS"] = str(NEW_ADMIN)

@@ -564,16 +564,13 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["allowed_mentions"].to_dict()["parse"], [])
         self.assert_counts(full=1)
 
-    async def test_t21_synthetic_send_never_claims_real_deletion_success(self):
-        result = await self.service.send_test(self.source.guild.id)
-        self.assertEqual(result["reason"], "test_sent")
-        self.destination.send.assert_awaited_once()
-        self.assertIn("테스트", self.destination.send.call_args.kwargs["embed"].title)
+    async def test_reading_diagnostics_never_claims_real_deletion_success(self):
+        await self.service.refresh_diagnostics(self.source.guild)
+        self.destination.send.assert_not_awaited()
         status = self.assert_counts()
         self.assertIsNone(status["last_full"])
         self.assertEqual(status["public_deletion_status"], "check_required")
-        self.assertEqual(status["test_result"], "test_sent")
-        self.assertFalse(result["deletion_pipeline_verified"])
+        self.assertNotIn("test_result", status)
 
     async def test_latest_unknown_permissions_degrades_prior_full_health(self):
         await self.service.on_message_delete(make_message(self.source, message_id=100))
@@ -606,15 +603,14 @@ class V7PublicDeletionPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("공개 정책", embed_field(self.destination.send.call_args.kwargs["embed"], "원문"))
         self.assertEqual(status["public_deletion_status"], "check_required")
 
-    async def test_failed_second_transport_probe_replaces_previous_success_state(self):
-        self.assertEqual((await self.service.send_test(1))["reason"], "test_sent")
+    async def test_diagnostics_reflect_permission_loss_without_sending(self):
+        self.assertEqual((await self.service.refresh_diagnostics(1))["reason"], "ready")
         self.destination.permissions_for.side_effect = None
         self.destination.permissions_for.return_value = _permissions(view_channel=True, send_messages=True)
-        result = await self.service.send_test(1)
+        result = await self.service.refresh_diagnostics(1)
         self.assertEqual(result["reason"], "destination_bot_embed_links")
         self.assertEqual(result["result"], "failed")
-        self.assertEqual(self.service.diagnostics(1)["test_result"], "destination_bot_embed_links")
-        self.destination.send.assert_awaited_once()
+        self.destination.send.assert_not_awaited()
 
     async def test_category_permission_invalidation_refetches_synced_child(self):
         source, destination, _ = real_channel_pair(category_sync=True)

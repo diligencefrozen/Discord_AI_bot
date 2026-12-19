@@ -6,8 +6,6 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-import sqlite3
-import tempfile
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -54,6 +52,13 @@ class PureTests(unittest.TestCase):
         parsed = Settings.read(env, Mock())
         self.assertEqual(list(parsed.guilds), [1])
         self.assertTrue(parsed.news)
+        self.assertTrue(parsed.guilds[1].news)
+        self.assertTrue(Channels.parse({"source_channel_ids": ["2"]}).news)
+        both = {"source_channel_ids": ["2"], "profile_command_channel_ids": ["3"]}
+        self.assertFalse(Channels.parse(both).news)
+        self.assertTrue(Channels.parse({**both, "news_enabled": True}).news)
+        with self.assertRaises(ValueError):
+            Channels.parse({**both, "news_enabled": "0"})
         self.assertFalse(parsed.profile)
         for key, value in (("GUILDS_JSON", '{"1":{},"1":{}}'), ("HISTORY_TOTAL_LIMIT", "10001"),
                            ("GENERATION_TIMEOUT_SECONDS", "nan")):
@@ -115,11 +120,8 @@ def iter_async(items):
 
 class CommunityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.store = Store(Path(tmp.name) / "community_ai.sqlite3")
-        self.store.initialize()
-        self.guild = NS(id=1, owner_id=9, unavailable=False, default_role=NS(id=1), me=NS(id=90))
+        self.store = Store()
+        self.guild = NS(id=1, name="아사모", owner_id=9, unavailable=False, default_role=NS(id=1), me=NS(id=90))
         self.user = NS(id=8, bot=False, guild=self.guild, display_name="**도리**",
                        display_avatar=NS(url="https://cdn.discordapp.com/avatars/example"))
         self.owner = NS(id=9, bot=False, guild=self.guild, send=AsyncMock())
@@ -127,7 +129,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.bot = Mock(user=self.guild.me)
         self.bot.get_guild.return_value = self.guild
         self.bot.is_ready.return_value = True
-        self.config = Settings({1:Channels((11,), 12, (11, 13))}, True, True)
+        self.config = Settings({1:Channels((11,), True, (11, 13))}, True, True)
         self.metrics = Mock()
         self.generate = AsyncMock(return_value=json.dumps(PROFILE))
         self.service = self.new_service()
@@ -145,6 +147,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             ch.get_partial_message.return_value.delete = AsyncMock()
             self.channels[i] = ch
         self.guild.get_channel = self.channels.get
+        self.guild.text_channels = list(self.channels.values())
         self.ctx = NS(guild=self.guild, author=self.owner, channel=self.channels[13], typing=typing,
                       message=NS(mentions=[self.user]), reply=AsyncMock(return_value=NS(id=700, delete=AsyncMock())))
         clock = patch("community_ai_service.now", return_value=NOW)
@@ -182,9 +185,9 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ctx.reply.await_args.kwargs["mention_author"])
         self.assertEqual(self.ctx.reply.await_args.kwargs["allowed_mentions"], NO_PINGS)
         self.assertEqual(len(self.store.posts(1, 8)), 1)
-        db = self.store.path.read_bytes()
+        metadata = repr(vars(self.store))
         for secret in (TEXTS[0], PROFILE["title"], "system_prompt"):
-            self.assertNotIn(secret.encode(), db)
+            self.assertNotIn(secret, metadata)
 
     async def test_other_member_card_and_withdrawal_deletes_post(self):
         self.chat(8)
@@ -204,6 +207,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         with patch("community_ai_service.confirmation", AsyncMock(return_value=True)) as confirm:
             await self.service.consent(self.ctx, "전체", True)
             self.assertIn("Gemini", confirm.await_args.args[1])
+            self.assertIn("재시작", confirm.await_args.args[1])
         self.assertEqual(self.store.consents(1, "profile"), {9:NOW.timestamp()})
         self.assertEqual(self.store.consents(1, "news"), {9:NOW.timestamp()})
         self.store.consent(1,9,["news"],0,True)
@@ -346,8 +350,9 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Unavailable):
                 await self.new_service().publish(self.guild, period, self.owner)
             card = self.channels[12].send.await_args.kwargs["embed"]
-            self.assertIn("통계 전용", card.footer.text)
-            self.assertEqual(card.footer.text.splitlines()[-1], "도리일보 · "+period)
+            self.assertEqual(card.footer.text, f"도리일보 · 2026년 {period[-2:]}월호")
+            self.assertIn("아사모", card.author.name)
+            self.assertIn("하루에만" if period.endswith("12") else "잠시 쉬어", card.title)
             self.assertEqual(self.store.news(1,period)["status"], "published")
         self.generate.assert_not_awaited()
         self.assertEqual(self.channels[12].send.await_count, 2)
@@ -362,12 +367,20 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Unavailable):
             await self.service.news_command(self.ctx, "미리보기 2026-12")
         self.channels[12].send.assert_not_awaited()
-        with patch("community_ai_service.confirmation", AsyncMock(return_value=True)):
+        for channel in self.channels.values():
+            channel.send.assert_not_awaited()
+        with patch("community_ai_service.confirmation", AsyncMock(return_value=True)) as confirm:
             await self.service.news_command(self.ctx, "발행 2026-12")
+            self.assertIn("공개 대화방 3곳", confirm.await_args.args[1])
+        self.assertIn("3/3곳", self.ctx.reply.await_args.args[0])
         self.assertEqual(self.generate.await_count, 2)
         self.assertEqual(self.generate.await_args.kwargs["max_tokens"], 1200)
         self.assertEqual(self.generate.await_args.kwargs["requester_id"], 9)
-        self.assertIn("함께 즐긴", self.channels[12].send.await_args.kwargs["embed"].description)
+        card = self.channels[12].send.await_args.kwargs["embed"]
+        self.assertEqual(card.title, NEWS["headline"])
+        self.assertEqual(card.fields[0].name, NEWS["stories"][0]["title"])
+        for phrase in ("적격", "입력 표본", "공개 채널", "조회 완료", "이달의 이야기 1", "미만", "통계 전용"):
+            self.assertNotIn(phrase, str(card.to_dict()))
 
     async def test_news_aggregates_nonparticipants_but_never_transmits_their_text(self):
         self.chat(10, news=True)
@@ -376,8 +389,8 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_not_awaited()
         card = self.channels[12].send.await_args.kwargs["embed"]
         self.assertIn("10개", card.fields[0].value)
-        self.assertNotIn("활동 회원", card.fields[0].value)
-        self.assertIn("AI 입력 표본 0개", card.footer.text)
+        self.assertNotIn("명이", card.fields[0].value)
+        self.assertNotIn("AI", card.footer.text)
 
     async def test_preview_dm_failure_never_sends_public_result(self):
         self.owner.send.side_effect = TimeoutError()
@@ -385,13 +398,133 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.channels[12].send.assert_not_awaited()
         self.assertNotIn("embed", self.ctx.reply.await_args.kwargs)
 
-    async def test_private_channel_blocks_reconciliation(self):
-        self.store.reserve_news(1, "2026-12", 12, 0, preview=False, manual=False)
-        self.store.transition(1, "2026-12", "reserved", "sending", 0)
+    async def test_private_channel_blocks_duplicate_check(self):
+        self.guild.text_channels = [self.channels[12]]
         self.channels[12].overwrites = {object():discord.PermissionOverwrite(view_channel=False)}
-        await self.service.recover(self.guild)
-        self.assertEqual(self.store.news(1, "2026-12")["status"], "uncertain")
+        with self.assertRaises(Unavailable):
+            await self.service.publish(self.guild, "2026-12")
+        self.assertEqual(self.store.news(1, "2026-12")["status"], "held")
         self.channels[12].history.assert_not_called()
+
+    async def test_three_guilds_get_independent_issues_one_delivery_at_a_time(self):
+        guilds, configs, deliveries, editions = {}, {}, [], {}
+        topics = {1: ("아사모", "아이폰"), 2: ("삼사모", "갤럭시"), 3: ("배사모", "스쿼드")}
+        in_flight = 0
+
+        async def deliver(gid, cid, **kwargs):
+            nonlocal in_flight
+            in_flight += 1
+            await asyncio.sleep(0)
+            self.assertEqual(in_flight, 1)
+            deliveries.append((gid, cid, kwargs["nonce"]))
+            self.assertEqual(kwargs["allowed_mentions"], NO_PINGS)
+            embed = kwargs["embed"]
+            self.assertIs(editions.setdefault(gid, embed), embed)
+            self.assertIn(topics[gid][0], embed.author.name)
+            self.assertIn(topics[gid][1], embed.title)
+            in_flight -= 1
+            return NS(id=cid+1000)
+
+        for gid, (name, topic) in topics.items():
+            guild = NS(id=gid, name=name, unavailable=False, default_role=NS(id=gid),
+                       me=self.bot.user, text_channels=[])
+            guilds[gid] = guild
+            source = gid * 100 + 1
+            configs[gid] = Channels((source,), True, ())
+            self.store.activate(gid, START.timestamp())
+            for uid in (8, 9):
+                self.store.consent(gid, uid, ["news"], START.timestamp(), True)
+            messages = [NS(id=gid*1000+i, author=NS(id=8+i%2, bot=False), content=topic+" "+txt,
+                           created_at=START + timedelta(days=i), is_system=lambda: False, webhook_id=None,
+                           reference=None, mentions=[], role_mentions=[], channel_mentions=[], message_snapshots=[])
+                        for i, txt in enumerate(TEXTS)]
+            lookup = {}
+            for cid in (source+2, source, source+1):
+                ch = Mock(spec=discord.TextChannel, id=cid, guild=guild, category=None, type=discord.ChannelType.text)
+                ch.name, ch.overwrites = "잡담", {}
+                ch.is_nsfw.return_value = False
+                ch.permissions_for.return_value = discord.Permissions.all()
+                ch.history.side_effect = lambda cid=cid, src=source, rows=messages, **kw: iter_async(
+                    rows if cid == src and "after" in kw else [])
+                ch.fetch_message.side_effect = lambda mid, rows=messages: next(m for m in rows if m.id == mid)
+                async def send(gid=gid, cid=cid, **kwargs):
+                    return await deliver(gid, cid, **kwargs)
+                ch.send.side_effect = send
+                guild.text_channels.append(ch)
+                lookup[cid] = ch
+            guild.get_channel = lookup.get
+
+        async def generate(encoded, **kwargs):
+            messages = json.loads(encoded)["messages"]
+            matches = [word for _, word in topics.values() if any(word in line for line in messages)]
+            self.assertEqual(len(matches), 1)
+            self.assertTrue(all(matches[0] in line for line in messages))
+            return json.dumps({**NEWS, "headline": matches[0]+" 이야기"})
+        self.generate.side_effect = generate
+        self.bot.get_guild.side_effect = guilds.get
+        self.service.config = replace(self.config, guilds=configs)
+        await self.service.tick()
+        await self.service.tick()
+        self.assertEqual(self.generate.await_count, 3)
+        self.assertEqual([(gid, cid) for gid, cid, _ in deliveries],
+                         [(gid, gid*100+n) for gid in topics for n in (3, 1, 2)])
+        self.assertEqual(len({nonce for _, _, nonce in deliveries}), 9)
+
+    async def test_private_staff_log_and_unwritable_rooms_are_not_destinations(self):
+        for change in ("private", "staff", "unwritable", "nsfw", "announcement", "log"):
+            with self.subTest(change=change):
+                channel = self.channels[12]
+                channel.name = "운영진" if change == "staff" else "잡담"
+                channel.overwrites = {object():discord.PermissionOverwrite(view_channel=False)} if change == "private" else {}
+                channel.permissions_for.return_value = discord.Permissions.all()
+                channel.permissions_for.return_value.send_messages = change != "unwritable"
+                channel.is_nsfw.return_value = change == "nsfw"
+                channel.type = discord.ChannelType.news if change == "announcement" else discord.ChannelType.text
+                self.service.forbidden = {12} if change == "log" else set()
+                self.assertEqual(self.service.news_destinations(self.guild, None), (11, 13))
+
+    async def test_partial_retry_skips_confirmed_and_uncertain_copies(self):
+        self.channels[11].send.side_effect = TimeoutError()
+        self.channels[12].send.side_effect = discord.Forbidden(NS(status=403, reason="Forbidden"), "denied")
+        first = await self.service.publish(self.guild, "2026-12")
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["messages"], {13:800})
+        self.assertEqual(first["uncertain"], {11})
+        self.channels[12].send.side_effect = None
+        second = await self.service.publish(self.guild, "2026-12", self.owner)
+        self.assertEqual(second["status"], "uncertain")
+        self.assertEqual(second["messages"], {12:800, 13:800})
+        self.assertEqual(self.channels[12].send.await_count, 2)
+        self.channels[11].send.assert_awaited_once()
+        self.channels[13].send.assert_awaited_once()
+
+    async def test_legacy_footer_only_skips_the_room_that_already_has_the_issue(self):
+        old = discord.Embed().set_footer(text="구독 안내\n도리일보 · 2026-12")
+        self.channels[12].history.side_effect = lambda **kw: iter_async([NS(author=self.bot.user, embeds=[old], id=4)])
+        row = await self.service.publish(self.guild, "2026-12")
+        self.channels[12].send.assert_not_awaited()
+        self.assertEqual(row["messages"], {11:800, 12:4, 13:800})
+        self.assertEqual(row["status"], "published")
+
+    async def test_confirmed_audience_cannot_expand_and_withdrawal_stops_delivery(self):
+        self.guild.text_channels.pop()
+        async def expand(*args):
+            self.guild.text_channels.append(self.channels[13])
+            return True
+        with patch("community_ai_service.confirmation", side_effect=expand), self.assertRaises(Unavailable):
+            await self.service.news_command(self.ctx, "발행")
+        self.channels[11].send.assert_not_awaited()
+        self.grant(news=True)
+        async def withdraw(**kwargs):
+            self.store.consent(1, 9, ["news"], 0, False)
+            self.service.invalidate(1)
+            return self.channels[11].send.return_value
+        self.channels[11].send.side_effect = withdraw
+        with self.assertRaises(Unavailable):
+            await self.service.publish(self.guild, "2026-12")
+        self.channels[11].send.return_value.delete.assert_awaited_once()
+        self.channels[12].send.assert_not_awaited()
+        self.channels[13].send.assert_not_awaited()
 
     async def test_second_profile_during_generation_fails_before_history(self):
         self.grant()
@@ -416,54 +549,55 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_awaited_once()
         self.ctx.reply.assert_awaited_once()
 
-    def test_metadata_retention_and_parallel_db_reservation(self):
+    def test_metadata_retention_and_parallel_reservation(self):
         from concurrent.futures import ThreadPoolExecutor
         def reserve():
             try:
-                self.store.reserve_news(1, "2026-12", 12, 0, preview=False, manual=False)
+                self.store.reserve_news(1, "2026-12", (12,), 0, preview=False, manual=False)
                 return True
             except Unavailable:
                 return False
         with ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(reserve) for _ in range(2)]
             self.assertEqual(sum(f.result() for f in futures), 1)
-        self.store.reserve_news(2, "2026-12", 15, 0, preview=False, manual=False)
+        self.store.reserve_news(2, "2026-12", (15,), 0, preview=False, manual=False)
         self.store.record_post(1, 8, 9, 13, 300, 0, True)
         self.store.retain(121*86400)
         self.assertFalse(self.store.posts(1, 8))
         self.store.gate(1, [("target", 8, 60)], 5)
-        self.assertEqual(self.store.news(2, "2026-12")["channel"], "15")
-        self.assertEqual(self.store.news(1, "2026-12")["channel"], "12")
+        self.assertEqual(self.store.news(2, "2026-12")["destinations"], (15,))
+        self.assertEqual(self.store.news(1, "2026-12")["destinations"], (12,))
 
     async def test_uncertain_send_no_duplicate_and_restart_reconciliation(self):
+        self.guild.text_channels = [self.channels[12]]
         self.channels[12].send.side_effect = TimeoutError()
-        with self.assertRaises(TimeoutError):
-            await self.service.publish(self.guild, "2026-12")
+        await self.service.publish(self.guild, "2026-12")
         self.assertEqual(self.store.news(1,"2026-12")["status"], "uncertain")
         embed = self.channels[12].send.await_args.kwargs["embed"]
         self.channels[12].history.side_effect = lambda **k: iter_async([NS(author=self.user, embeds=[embed], id=1),
                                                                      NS(author=self.guild.me, embeds=[embed], id=2)])
         with self.assertRaises(Unavailable):
-            await self.new_service().publish(self.guild, "2026-12")
-        self.assertEqual(self.store.news(1,"2026-12")["message"], "2")
+            await self.service.publish(self.guild, "2026-12", self.owner)
+        self.store = Store()
+        with self.assertRaisesRegex(Unavailable, "이미 모든 대화방에 발행"):
+            await self.new_service().publish(self.guild, "2026-12", self.owner)
+        self.assertEqual(self.store.news(1,"2026-12")["messages"], {12: 2})
+        self.assertEqual(self.store.latest_published(1), "2026-12")
         self.channels[12].send.assert_awaited_once()
 
-    async def test_crash_after_send_and_before_send(self):
-        original = self.store.transition
-        def fail_commit(gid, period, old, new, stamp, **kw):
-            if new in ("published", "uncertain"):
-                raise sqlite3.OperationalError()
-            original(gid, period, old, new, stamp, **kw)
-        with patch.object(self.store, "transition", side_effect=fail_commit), self.assertRaises(sqlite3.Error):
-            await self.service.publish(self.guild, "2026-12")
-        self.assertEqual(self.store.news(1,"2026-12")["status"], "sending")
-        self.store.reserve_news(1, "2026-11", 12, 0, preview=False, manual=False)
-        await self.new_service().recover(self.guild)
-        self.assertEqual(self.store.news(1,"2026-12")["status"], "uncertain")
-        self.assertEqual(self.store.news(1,"2026-11")["status"], "held")
+    async def test_held_retry_keeps_ai_budget_and_consent_snapshot(self):
+        self.grant(news=True)
+        snapshot = self.store.consents(1, "news")
+        self.store.consent(1, 8, ["news"], 0, False)
+        self.assertIn(8, snapshot)
+        self.assertNotIn(8, self.store.consents(1, "news"))
+        self.store.reserve_news(1, "2026-12", (12,), 0, preview=False, manual=False)
+        self.assertTrue(self.store.use_news_ai(1, "2026-12"))
+        self.store.transition(1, "2026-12", "reserved", "held", 1)
+        self.store.reserve_news(1, "2026-12", (12,), 2, preview=False, manual=True)
+        self.assertFalse(self.store.use_news_ai(1, "2026-12"))
         with self.assertRaises(Unavailable):
-            await self.new_service().publish(self.guild, "2026-12", self.owner)
-        self.channels[12].send.assert_awaited_once()
+            self.store.transition(1, "2026-12", "sending", "published", 3)
 
     async def test_history_truncation_or_error_never_publishes_quiet_issue(self):
         self.service.config = replace(self.config, per_channel=1)
@@ -518,9 +652,7 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.generate.side_effect = GeminiProviderError(error, "secret")
             before = self.generate.await_count
-            # Independent guild ledgers are simulated by separate fresh DBs for the same issue.
-            self.store = Store(self.store.path.parent / (error+".db"))
-            self.store.initialize()
+            self.store = Store()
             self.service = self.new_service()
             self.grant(news=True)
             if error == "invalid_json":
@@ -533,24 +665,29 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(TEXTS[0], logs)
             self.assertEqual(self.generate.await_count, before+1)
             embed = self.channels[12].send.await_args.kwargs["embed"]
-            self.assertIn("통계 전용", embed.footer.text)
+            self.assertEqual(embed.footer.text, "도리일보 · 2026년 12월호")
             self.assertNotIn("secret", str(embed.to_dict()))
 
-    async def test_damaged_unknown_or_missing_store_stays_closed(self):
-        for filename, data in (("missing",None),("corrupt",b"unreadable"),("empty",b"")):
-            path = self.store.path.parent / filename
-            if data is not None:
-                path.write_bytes(data)
-            self.service.store = Store(path)
-            with self.assertRaises(sqlite3.Error):
-                await self.service.publish(self.guild, "2026-12")
-            if data is None:
-                self.assertFalse(path.exists())
-            else:
-                self.assertEqual(path.read_bytes(), data)
-                with self.assertRaises(FileExistsError):
-                    self.service.store.initialize()
-        self.channels[12].send.assert_not_awaited()
+    async def test_fresh_process_resets_consent_issues_limits_and_card_ids(self):
+        self.grant()
+        self.grant(news=True)
+        self.store.record_post(1, 8, 9, 13, 300, 0, True)
+        self.store.daily_attempt(1, "2027-01-01", 0, 1)
+        self.store.reserve_news(1, "2026-12", (12,), 0, preview=True, manual=True)
+        await self.service.publish(self.guild, "2026-12")
+        self.store = Store()
+        self.service = self.new_service()
+        self.assertFalse(self.store.consents(1, "profile"))
+        self.assertFalse(self.store.consents(1, "news"))
+        self.assertFalse(self.store.posts(1, 8))
+        self.assertIsNone(self.store.news(1))
+        self.store.gate(1, [("target", 8, 60)], 5)
+        self.store.daily_attempt(1, "2027-01-01", 5, 1)
+        self.store.reserve_news(1, "2026-12", (12,), 5, preview=True, manual=True)
+        await self.service.news_command(self.ctx, "상태")
+        self.assertIn("재시작", self.ctx.reply.await_args.args[0])
+        with self.assertRaisesRegex(Unavailable, "동의"):
+            await self.service.profile(self.ctx, "<@8>")
         self.generate.assert_not_awaited()
 
     async def test_admin_and_button_owner_rechecked(self):

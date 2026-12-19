@@ -41,7 +41,7 @@ def lifecycle():
         "_intro_view": lambda: bot_ui.IntroView(), "TypingIntroView": bot_ui.TypingIntroView,
         "load_xp_data": Mock(), "load_achievements_data": Mock(),
     }
-    for name in ("_start_interaction_service", "_question_interaction_service", "_image_interaction_service", "_growth_interaction_service", "_menu_interaction_service", "_admin_action_service", "_admin_test_service"):
+    for name in ("_start_interaction_service", "_question_interaction_service", "_image_interaction_service", "_growth_interaction_service", "_menu_interaction_service", "_admin_action_service"):
         namespace[name] = AsyncMock()
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "main.py", "exec"), namespace)

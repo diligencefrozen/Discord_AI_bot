@@ -72,7 +72,7 @@ load_dotenv()
 # 24시간 경험치 시스템 (Daily XP & Rewards)
 # ────────────────────────────────────────────────────────────────────────────
 
-def _state_path(filename: str, *, migrate_legacy: bool = True) -> Path:
+def _state_path(filename: str) -> Path:
     """Return a state path while preserving the historical CWD default.
 
     Northflank deployments can mount a persistent volume and set ``DATA_DIR``
@@ -86,7 +86,7 @@ def _state_path(filename: str, *, migrate_legacy: bool = True) -> Path:
     # One-time migration for deployments that previously wrote to CWD. Copy
     # the primary and adjacent backup generations only when their target is
     # absent, preserving existing mounted-volume data and Pickle bytes.
-    if migrate_legacy and configured and target != legacy:
+    if configured and target != legacy:
         candidates = [legacy, *legacy.parent.glob(f"{legacy.name}.bak.*")]
         for source in candidates:
             destination = root / source.name
@@ -793,13 +793,12 @@ async def _announce_vip_winner(message) -> bool:
     save_xp_data()
     weekend = data.get("legendary_on_weekend", False)
     embed = discord.Embed(
-        title="🎊 주말 VIP Winner!" if weekend else "🏆 VIP Winner!",
-        description=(f"{message.author.mention}님이 오늘의 **✨ 전설** 등급을 달성했어요!\n"
-                     f"적격 채팅 활동 **{data['activity_xp']} XP** · 축하합니다! 🎉"),
+        title="🎊 주말의 전설이 탄생했어요!" if weekend else "🏆 오늘의 전설이 탄생했어요!",
+        description=(f"{message.author.mention}님, **{data['activity_xp']} XP**를 모아 **✨ 전설**에 올랐어요!\n"
+                     "오늘도 함께 수다 떨어 줘서 고마워요. 축하해요! 🎉"),
         color=0xFFD700, timestamp=datetime.datetime.now(seoul_tz),
     )
     embed.set_thumbnail(url=message.author.display_avatar.url)
-    embed.set_footer(text="사용자마다 하루 한 번 축하 · 등급은 활동 XP만 반영")
     try:
         await message.channel.send(
             embed=embed,
@@ -2848,7 +2847,7 @@ async def on_message(message: discord.Message):
                     f"**{message.author.mention}** 님이 **{tier['name']}** 등급에 도달했습니다!\n"
                     f"{weekend_msg}"
                     f"\n"
-                    f"**등급 판단 XP:** {get_user_xp(user_id).get('activity_xp', 0)} XP\n"
+                    f"**활동 XP:** {get_user_xp(user_id).get('activity_xp', 0)} XP\n"
                     f"**총 XP:** {get_user_xp(user_id)['xp']} (활동 + 업적 보너스 + 이전 기록)\n"
                     f"**보상 안내:** {tier['reward']}\n"
                     f"{claim_line}"
@@ -4687,17 +4686,10 @@ async def _admin_action_service(interaction, action_id):
         await _interaction_send(interaction, "⛔ 관리 권한이 없습니다.")
         return
     if action_id == "admin:rules":
-        await send_active_rules_response(interaction, active_bad_roots(), test_service=_admin_test_service)
+        await send_active_rules_response(interaction, active_bad_roots())
         return
     if action_id == "admin:edit-status":
         await _interaction_send(interaction, EDIT_MODERATION.status_text(interaction.guild.id))
-        return
-    if action_id == "admin:deletion-test":
-        await _interaction_defer(interaction)
-        result = await DELETION_AUDIT.send_test(interaction)
-        await _interaction_send(interaction,
-            f"공용 삭제 로그 전송 테스트: {result.get('result', 'failed')} · {result.get('reason', 'unknown')}\n"
-            "인공 카드의 목적지 송신 검사입니다. 실제 공개 메시지의 삭제·검열 상세 기록은 별도 확인해야 합니다.")
         return
     if action_id != "admin:settings":
         if await handle_admin_action(interaction, action_id):
@@ -4705,58 +4697,41 @@ async def _admin_action_service(interaction, action_id):
         await _interaction_send(interaction, "관리 작업을 선택해 주세요.")
         return
     await _interaction_defer(interaction)
-    state_root = XP_DATA_FILE.parent
-    deletion_status = await DELETION_AUDIT.refresh_diagnostics(interaction.guild)
-    last_full = deletion_status.get("last_full")
-    last_full_text = (last_full.astimezone(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S KST")
-                      if isinstance(last_full, datetime.datetime) and last_full.tzinfo is not None else "없음")
-    destination_ids = ", ".join(str(value) for value in deletion_status.get("destination_ids", ())) or "미확인"
-    destination_resolution = {"cache": "캐시 성공", "rest": "REST 복구", "missing": "실패", "failed": "실패"}.get(
-        deletion_status.get("destination_resolution"), deletion_status.get("destination_resolution", "검사 필요"))
-    public_deletion_status = {"confirmed": "확인됨 · 실제 상세 전송 이력", "failed": "실패", "check_required": "검사 필요"}.get(
-        deletion_status.get("public_deletion_status"), "검사 필요")
-    status_text = (
-        f"⚙️ 운영 상태\n활성 금칙어: {len(active_bad_roots())}개\n"
-        f"저장 경로 설정: {'DATA_DIR/STATE_DIR' if os.getenv('DATA_DIR') or os.getenv('STATE_DIR') else '작업 디렉터리'}\n"
-        f"저장 디렉터리 쓰기 가능: {'예' if state_root.is_dir() and os.access(state_root, os.W_OK) else '아니오'}\n"
-        "영속 볼륨 연결 여부는 호스팅에서 확인해야 합니다.\n"
-        f"슬래시 로컬 등록: {len(bot.tree.get_commands())}개\n"
-        f"이번 프로세스 원격 게시 성공: {'예' if _slash_registration_state.synced else '미확인'}\n"
-        "로컬 등록은 Discord 명령 선택기 표시를 보장하지 않습니다.\n"
-        "🧪 도리봇 · 공용 삭제 기록 상태\n"
-        f"서버: {interaction.guild.id} / 기록 목적지: {destination_ids}\n"
-        f"목적지 조회: {destination_resolution}\n"
-        f"배포 플래그: ENABLED={int(deletion_status.get('enabled', False))} · INCLUDE_CONTENT={int(deletion_status.get('include_content', False))} · ALL_GUILD_CHANNELS={int(deletion_status.get('all_guild_channels', False))}\n"
-        f"등록 원본 공개 기록: {'켜짐' if deletion_status.get('registered_source_content', False) else '선택 동의 방식'} · 설정 {'유효' if deletion_status.get('registered_source_content_valid', False) else '오류'}\n"
-        f"선택 동의 목록: {'유효' if deletion_status.get('private_full_sources_valid', False) else '오류'} · 이 서버 {deletion_status.get('private_full_source_count', 0)}개\n"
-        f"공용 로그 진단: {deletion_status.get('reason', 'unknown')}\n"
-        f"봇 로그 권한: 보기 {deletion_status.get('bot_view_channel', False)} · 보내기 {deletion_status.get('bot_send_messages', False)} · 임베드 {deletion_status.get('bot_embed_links', False)}\n"
-        f"기록 가능/제외 채널: {deletion_status.get('eligible_source_count', 0)}/{deletion_status.get('excluded_source_count', 0)} · 수신지 {deletion_status.get('destination_count', 0)}개\n"
-        f"일반 공개 채널 상세 감사: {public_deletion_status}\n"
-        f"최근 실제 삭제: 상세(sent_full) {deletion_status.get('sent_full', 0)} · 기본/원문 생략(sent_metadata_only) {deletion_status.get('sent_metadata_only', 0)} · 구형 제한(sent_restricted) {deletion_status.get('sent_restricted', 0)} · 실패(failed) {deletion_status.get('failed', 0)} · 제외/누락(skipped) {deletion_status.get('skipped', 0)} · 드롭 {deletion_status.get('dropped', 0)}\n"
-        f"최근 원인 코드: {deletion_status.get('last_reason') or '없음'} · 판정 {deletion_status.get('last_decision') or '없음'} · 단계 {deletion_status.get('last_stage') or '없음'}\n"
-        f"권한 판정 근거: {deletion_status.get('last_permission_reason') or '없음'} · 단계 {deletion_status.get('last_permission_stage') or '없음'}\n"
-        f"마지막 상세 전송: {last_full_text}\n"
-        f"전송 테스트: {deletion_status.get('test_result', 'not_run')}\n"
-        "※ 기본 기록은 작성자·채널을 표시하며, 원문은 공개 설정에 따라 표시합니다.\n"
-        "등록 원본은 원문 공개가 기본이며, 미등록 비공개 채널은 보호합니다. 전송 테스트와 실제 삭제 처리는 별도 확인합니다.\n"
-        "삭제 스냅샷은 메모리에만 잠시 보관하며 파일은 다운로드하지 않습니다.\n"
-        f"{_slash_visibility_audit.status_text()}\n"
-        f"{EDIT_MODERATION.status_text(interaction.guild.id)}\n"
-        "관리 기록과 중복 실행 방지는 메모리이며 재시작 시 초기화됩니다."
-    )
+    status = await DELETION_AUDIT.refresh_diagnostics(interaction.guild)
+    command_summary = f"명령어 {len(bot.tree.get_commands())}개"
+    if not _slash_registration_state.synced:
+        command_summary += " (등록 확인 필요)"
+    lines = ["**⚙️ 운영 상태**", f"금칙어 {len(active_bad_roots())}개 · {command_summary}"]
+    reason = status["reason"]
+    destination = ", ".join(f"<#{cid}>" for cid in status["destination_ids"])
+    if reason == "ready":
+        lines.append(f"삭제 기록 {status['eligible_source_count']}개 채널 → {destination}")
+    else:
+        hint = {
+            "disabled": "꺼짐",
+            "destination_missing": "기록 채널을 지정해 주세요.",
+            "destination_ambiguous": "기록 채널을 하나만 지정해 주세요.",
+            "destination_bot_view_channel": "봇에 채널 보기 권한이 필요해요.",
+            "destination_bot_send_messages": "봇에 메시지 보내기 권한이 필요해요.",
+            "destination_bot_embed_links": "봇에 링크 첨부 권한이 필요해요.",
+        }.get(reason, "기록 채널과 봇 권한을 확인해 주세요.")
+        channel = f" {destination}" if reason.startswith("destination_bot_") else ""
+        lines.append(f"삭제 기록{channel} · {hint}")
+    sent = status["sent_full"] + status["sent_metadata_only"] + status["sent_restricted"]
+    if sent:
+        summary = f"재시작 후 {sent:,}건 중 원문 포함 {status['sent_full']:,}건"
+        if status["last_full"]:
+            summary += f" (마지막 전송 {discord.utils.format_dt(status['last_full'], style='R')})"
+        lines.append(summary)
+    issues = [f"{label} {status[key]:,}건" for key, label in (
+        ("failed", "전송 실패"), ("dropped", "누락")
+    ) if status[key]]
+    if issues:
+        lines.append("⚠️ " + " · ".join(issues))
+    status_text = "\n".join(lines)
     if await handle_admin_action(interaction, action_id, status_text=status_text):
         return
     await _interaction_send(interaction, "관리 작업을 선택해 주세요.")
-
-
-async def _admin_test_service(interaction, content: str):
-    if log_admin_access(interaction, source="test_service", event="admin_action") is not None:
-        await _interaction_send(interaction, "⛔ 관리 권한이 없습니다.")
-        return
-    detected = find_badroot(content)
-    result = f"탐지됨: `{detected}`" if detected else "탐지되지 않았습니다."
-    await _interaction_send(interaction, result)
 
 
 SLASH_COMMAND_NAMES = frozenset(("시작", "질문", "그림", "내정보", "관리"))
@@ -4782,7 +4757,6 @@ async def _register_slash_commands_once(*, sync=False):
             image_service=_image_interaction_service,
             growth_service=_growth_interaction_service,
             admin_service=_admin_action_service,
-            admin_test_service=_admin_test_service,
         )
         logging.info("event=slash_registered scope=global count=%d names=%s",
                      len(bot.tree.get_commands()), ",".join(sorted(command.name for command in bot.tree.get_commands())))
@@ -4886,7 +4860,7 @@ async def on_disconnect():
 # ────────── 실행 ──────────
 COMMUNITY_AI = CommunityAI(
     bot, CommunityAISettings.read(os.environ, lambda code: logging.warning("event=community_config reason=%s", code)),
-    CommunityAIStore(_state_path("community_ai.sqlite3", migrate_legacy=False)),
+    CommunityAIStore(),
     _generate_community_text, _metric,
     set(LOG_ROUTES) | {int(value) for value in [os.getenv("MOD_LOG_CHANNEL_ID", "").strip()]
                        if value.isascii() and value.isdecimal() and len(value) <= 20},
