@@ -29,7 +29,7 @@ ACTION_LABELS = {
     "timeout": "타임아웃", "untimeout": "타임아웃 해제", "nickname": "서버 별명 변경",
     "reset_nickname": "서버 별명 초기화", "ban": "영구 밴", "unban": "밴 해제",
     "kick": "추방", "cleanup": "최근 메시지 정리", "slowmode": "채널 슬로우모드",
-    "lock": "채팅 잠금", "unlock": "잠금 해제", "warn": "임시 경고",
+    "lock": "채팅 얼리기", "unlock": "채팅 녹이기", "warn": "임시 경고",
 }
 PERMISSIONS = {
     "timeout": "moderate_members", "untimeout": "moderate_members",
@@ -109,7 +109,7 @@ class AdminRequest:
         elif self.action in ("lock", "unlock"):
             after = "거부" if self.action == "lock" else "상속"
             value = (f"\n@everyone 채팅 {self.before_value} → {after}"
-                     "\n역할별 허용은 유지돼요. 잠금을 풀면 서버 설정을 따라요.")
+                     "\n역할별 허용은 유지돼요. 다시 녹이면 서버 설정을 따라요.")
         elif self.action == "warn":
             value = "\n경고 1회 추가 · 자동 제재 없음 · 재시작 시 초기화"
         elif self.action == "ban":
@@ -210,7 +210,7 @@ class AdminService:
             if action == "slowmode" and not isinstance(channel, (discord.TextChannel, discord.Thread)):
                 raise AdminActionError("unsupported_channel", "텍스트 채널 또는 스레드에서 실행해 주세요.")
             if action in ("lock", "unlock") and not isinstance(channel, discord.TextChannel):
-                raise AdminActionError("unsupported_channel", "쓰기 잠금은 현재 텍스트 채널에서만 지원합니다.")
+                raise AdminActionError("unsupported_channel", "일반 텍스트 채널에서만 채팅을 얼릴 수 있어요.")
             bot_permissions = channel.permissions_for(bot_member)
             actor_permissions = channel.permissions_for(actor)
             if not self._has_permission(actor_permissions, "view_channel"):
@@ -605,8 +605,8 @@ class AdminChannelView(_BoundView):
         super().__init__(interaction, service, bind_channel=True)
         self.button("슬로우모드", "admin:slowmode", self.slowmode)
         if isinstance(interaction.channel, discord.TextChannel):
-            self.button("채팅 잠금", "admin:lock", self.lock)
-            self.button("잠금 해제", "admin:unlock", self.unlock)
+            self.button(ACTION_LABELS["lock"], "admin:lock", self.lock)
+            self.button(ACTION_LABELS["unlock"], "admin:unlock", self.unlock)
 
     async def interaction_check(self, interaction: Any) -> bool:
         if not await super().interaction_check(interaction):
@@ -666,7 +666,7 @@ async def handle_admin_action(interaction: Any, action_id: str, *, status_text: 
             return True
         text = f"**🔒 <#{interaction.channel.id}> 관리**"
         if isinstance(interaction.channel, discord.TextChannel):
-            text += "\n채팅 잠금은 @everyone에만 적용돼요."
+            text += "\n채팅을 얼려도 별도로 쓰기 권한을 받은 역할은 대화할 수 있어요."
         await _ephemeral(interaction, text,
                          view=AdminChannelView(interaction, ADMIN_SERVICE), allowed_mentions=_no_mentions())
     elif action_id == "admin:logs":

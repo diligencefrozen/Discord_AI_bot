@@ -71,6 +71,7 @@ class CommunityAI:
         self.jobs = set()
         self.generating = False
         self.history_slots = asyncio.Semaphore(2)
+        self.news_lock = asyncio.Lock()
         self.scheduler = None
         self.retained = None
 
@@ -84,7 +85,7 @@ class CommunityAI:
         if guild.unavailable or not self.bot.is_ready():
             raise Unavailable("guild_unavailable", "서버 연결을 확인한 후 다시 시도해 주세요.")
         channels = [public_channel(guild, i, actor, self.forbidden) for i in cfg.sources]
-        out = public_channel(guild, dest, actor, self.forbidden, output=True)
+        out = public_channel(guild, dest, actor, self.forbidden, output=True) if dest is not None else None
         return channels, out
 
     async def history(self, channels, start, end, grants, target):
@@ -95,7 +96,9 @@ class CommunityAI:
     def job(self, guild, cfg, dest, key):
         if any(j.guild == guild.id and j.key == key for j in self.jobs):
             raise Unavailable("busy", "같은 요청을 처리 중이에요.")
-        job = Job(guild.id, {*cfg.sources, dest}, key)
+        job = Job(guild.id, set(cfg.sources), key)
+        if dest is not None:
+            job.channels.add(dest)
         self.jobs.add(job)
         try:
             yield job
@@ -229,14 +232,17 @@ class CommunityAI:
                 raise Unavailable("disabled", "설정된 기능 채널에서 동의해 주세요.")
             scopes = tuple(s for s in scopes if getattr(self.config, s)
                            and (cfg.profiles if s == "profile" else cfg.news))
-            if not scopes or ctx.channel.id not in {*cfg.sources, *cfg.profiles, cfg.news}:
+            if not scopes or ("news" not in scopes and ctx.channel.id not in {*cfg.sources, *cfg.profiles}):
                 raise Unavailable("disabled", "활성화된 기능의 지정 공개 채널에서 동의해 주세요.")
             public_channel(guild, ctx.channel.id, ctx.author, self.forbidden, output=True)
             selected = "·".join("회원 분석" if s == "profile" else "월간 신문" for s in scopes)
-            notice = (f"**{selected} 참여 동의**\n지정 공개 채널에서 동의한 시점 이후 직접 쓴 대화의 정제 표본을 "
-                      f"Google Gemini에 보냅니다. 회원 카드는 최근 {self.config.days}일, 신문은 지난달을 다룹니다. "
-                      "다른 회원도 카드를 요청할 수 있고 결과는 지정 채널에 공개됩니다. 자동 마스킹에는 한계가 있습니다. "
-                      "봇을 재시작하면 동의가 초기화됩니다. !AI철회 분석/신문/전체로 철회할 수 있습니다. 동의하려면 60초 안에 확인을 눌러 주세요.")
+            notice = (f"**{selected} 참여 동의**\n동의 후 지정 공개 채널에 쓴 대화 일부를 가려 Google Gemini에 보냅니다. "
+                      "개인정보가 모두 가려지지 않을 수 있어요. ")
+            if "news" in scopes:
+                notice += "지난달 이야기로 만든 도리일보는 이 서버의 모든 공개 대화방에 올라가요. "
+            if "profile" in scopes:
+                notice += f"최근 {self.config.days}일의 회원 카드는 다른 회원도 요청할 수 있고 지정 채널에 공개돼요. "
+            notice += "봇을 재시작하면 동의가 풀려요. !AI철회 분석/신문/전체로 철회할 수 있어요. 60초 안에 확인해 주세요."
             if not await confirmation(ctx, notice):
                 return
             public_channel(guild, ctx.channel.id, ctx.author, self.forbidden, output=True)
@@ -267,68 +273,159 @@ class CommunityAI:
         if not guild or not is_admin_authorized(actor, guild):
             raise Unavailable("admin_only", "서버 소유자 또는 등록된 파딱만 신문을 운영할 수 있어요.")
 
+    def news_destinations(self, guild, actor):
+        """Keep Discord's channel order. Only configured sources are read for articles."""
+        destinations = []
+        for channel in guild.text_channels:
+            try:
+                public_channel(guild, channel.id, actor, self.forbidden, output=True)
+            except Unavailable:
+                continue
+            destinations.append(channel.id)
+        return tuple(destinations)
+
     async def existing_issue(self, channel, period):
-        """A restart clears reservations, so also check recent posts by this bot."""
+        # Also recognize the footer used before the multi-channel rollout.
+        keys = {issue_key(period), f"도리일보 · {period}"}
         async with asyncio.timeout(self.config.history_timeout), self.history_slots:
             async for message in channel.history(limit=200):
-                if message.author.id == self.bot.user.id and any(
-                    (e.footer.text or "").splitlines()[-1:] == [issue_key(period)] for e in message.embeds
-                ):
-                    return message.id
+                if message.author.id != self.bot.user.id:
+                    continue
+                for embed in message.embeds:
+                    if (embed.footer.text or "").split("\n")[-1] in keys:
+                        return message.id
         return None
 
-    async def publish(self, guild, period, actor=None, preview=False):
-        cfg = self.channels(guild, "news")
+    async def prepare_issue(self, job, guild, cfg, actor, period, preview):
         start, end = month(now(), period)
+        channels, _ = self.routes(guild, cfg, actor, None)
+        grants = self.store.consents(guild.id, "news")
+        stats = await self.history(channels, start, end, grants, None)
+        encoded, samples = payload(stats, period, False)
+        await self.validate(job, guild, cfg, actor, None, grants, None, samples, verify=False)
+        ai, used = None, []
+        voices = Counter(s.author for s in samples)
+        if len(samples) >= 10 and max(voices.values()) <= len(samples) * 0.8:
+            self.idle_ai()
+            if preview or self.store.use_news_ai(guild.id, period):
+                used = samples
+                ai = await self.summary(encoded, False, actor)
+        await self.validate(job, guild, cfg, actor, None, grants, None, used, verify=True)
+        return newspaper(guild.name, period, stats, ai), grants, bool(ai)
+
+    async def pending_channels(self, job, guild, actor, period):
+        row = self.store.news(guild.id, period)
+        pending = []
+        for cid in row["destinations"]:
+            job.check()
+            if cid in row["messages"] or cid in row["uncertain"]:
+                continue
+            try:
+                channel = public_channel(guild, cid, actor, self.forbidden, output=True)
+                existing = await self.existing_issue(channel, period)
+            except (Unavailable, discord.HTTPException, OSError):
+                self.metric("community_news_channel_held")
+                continue
+            if existing is None:
+                pending.append(cid)
+            else:
+                self.store.delivery(guild.id, period, cid, existing)
+        job.check()
+        return pending
+
+    async def send_issue(self, job, guild, cfg, actor, period, pending, embed, grants):
+        for cid in pending:
+            job.check()
+            if actor:
+                self.admin(actor, guild)
+            self.routes(guild, cfg, actor, None)
+            if grants != self.store.consents(guild.id, "news"):
+                raise Unavailable("changed", CHANGED)
+            try:
+                channel = public_channel(guild, cid, actor, self.forbidden, output=True)
+                nonce = digest(f"{guild.id}:{period}:{cid}").hex()[:24]
+                sent = await channel.send(embed=embed, allowed_mentions=NO_PINGS, nonce=nonce)
+            except (Unavailable, discord.Forbidden, discord.NotFound):
+                self.metric("community_news_channel_held")
+                continue
+            except (discord.HTTPException, OSError):
+                # A timeout may have occurred after Discord accepted this copy.
+                self.store.delivery(guild.id, period, cid, None)
+                self.metric("community_news_channel_uncertain")
+                continue
+            if job.invalid:
+                await sent.delete()
+                job.check()
+            self.store.delivery(guild.id, period, cid, sent.id)
+
+    async def publish(self, guild, period, actor=None, preview=False, *, confirmed=None):
+        cfg = self.channels(guild, "news")
         if actor:
             self.admin(actor, guild)
-        with self.job(guild, cfg, cfg.news, ("news", period)) as job:
-            self.store.reserve_news(guild.id, period, cfg.news, now().timestamp(), preview=preview, manual=actor is not None)
-            state = "reserved"
-            try:
-                channels, out = self.routes(guild, cfg, actor, cfg.news)
-                if not preview:
-                    existing = await self.existing_issue(out, period)
-                    if existing is not None:
-                        self.store.transition(guild.id, period, state, "published", now().timestamp(), message=existing)
-                        if actor:
-                            raise Unavailable("duplicate", "게시 채널에 이미 발행된 호예요.")
-                        return
-                    job.check()
-                    channels, _ = self.routes(guild, cfg, actor, cfg.news)
-                grants = self.store.consents(guild.id, "news")
-                stats = await self.history(channels, start, end, grants, None)
-                encoded, samples = payload(stats, period, False)
-                await self.validate(job, guild, cfg, actor, cfg.news, grants, None, samples, verify=False)
-                ai, used = None, []
-                voices = Counter(s.author for s in samples)
-                if len(samples) >= 10 and max(voices.values()) <= len(samples) * 0.8:
-                    self.idle_ai()
-                    if preview or self.store.use_news_ai(guild.id, period):
-                        used = samples
-                        ai = await self.summary(encoded, False, actor)
-                channel = await self.validate(job, guild, cfg, actor, cfg.news, grants, None, used, verify=True)
-                embed = newspaper(period, start, end, stats, ai, len(used), len(channels))
+        with self.job(guild, cfg, None, ("news", period)) as job:
+            async with self.news_lock:
+                job.check()
+                destinations = () if preview else self.news_destinations(guild, actor)
+                if confirmed is not None and confirmed != destinations:
+                    raise Unavailable("changed", "대화방 목록이 바뀌었어요. 다시 확인해 주세요.")
+                self.store.reserve_news(guild.id, period, destinations, now().timestamp(),
+                                        preview=preview, manual=actor is not None)
                 if preview:
+                    embed, _, _ = await self.prepare_issue(job, guild, cfg, actor, period, True)
                     sent = await actor.send(embed=embed, allowed_mentions=NO_PINGS)
+                    if job.invalid:
+                        await sent.delete()
+                        job.check()
+                    return
+                state = "reserved"
+                try:
+                    self.routes(guild, cfg, actor, None)
+                    if not destinations:
+                        raise Unavailable("channel_send", "신문을 올릴 수 있는 공개 대화방이 없어요.")
+                    pending = await self.pending_channels(job, guild, actor, period)
+                    if pending:
+                        embed, grants, has_ai = await self.prepare_issue(job, guild, cfg, actor, period, False)
+                        self.store.transition(guild.id, period, state, "sending", now().timestamp())
+                        state = "sending"
+                        await self.send_issue(job, guild, cfg, actor, period, pending, embed, grants)
+                except Exception as error:
+                    self.store.transition(guild.id, period, state, "held", now().timestamp(), error=failure(error)[0])
+                    raise
+                row = self.store.news(guild.id, period)
+                missing = set(destinations) - row["messages"].keys()
+                if not missing:
+                    status = "published"
+                elif missing <= row["uncertain"]:
+                    status = "uncertain"
                 else:
-                    self.store.transition(guild.id, period, state, "sending", now().timestamp())
-                    state = "sending"
-                    nonce = digest(f"{guild.id}:{period}").hex()[:24]
-                    sent = await channel.send(embed=embed, allowed_mentions=NO_PINGS, nonce=nonce)
-                if job.invalid:
-                    await sent.delete()
-                    job.check()
-                if not preview:
-                    self.store.transition(guild.id, period, state, "published", now().timestamp(), message=sent.id)
+                    status = "partial" if row["messages"] else "held"
+                self.store.transition(guild.id, period, state, status, now().timestamp())
+                if status != "published":
+                    self.metric("community_news_" + status)
+                elif pending:
                     self.metric("community_news_published")
-                    if not ai:
+                    if not has_ai:
                         self.metric("community_news_stats_only")
-            except Exception as error:
-                if not preview and self.store.news(guild.id, period)["status"] == state:
-                    self.store.transition(guild.id, period, state, "held" if state == "reserved" else "uncertain",
-                                          now().timestamp(), error=failure(error)[0])
-                raise
+                elif actor:
+                    raise Unavailable("duplicate", "이미 모든 대화방에 발행된 호예요.")
+                return self.store.news(guild.id, period)
+
+    @staticmethod
+    def issue_status(row):
+        labels = {"reserved": "준비 중", "sending": "배달 중", "published": "발행 완료",
+                  "held": "발행 보류", "partial": "일부 발행", "uncertain": "전송 확인 필요"}
+        targets = set(row["destinations"])
+        count = len(targets.intersection(row["messages"]))
+        label = labels[row["status"]]
+        text = f"{issue_key(row['period'])} · {label}"
+        if targets:
+            text += f" · {count}/{len(targets)}곳"
+        uncertain = len(targets & row["uncertain"])
+        if uncertain and row["status"] != "uncertain":
+            text += f" · 전송 확인 필요 {uncertain}곳"
+        if row["status"] == "partial":
+            text += f"\n미발행분은 !신문 발행 {row['period']} 명령으로 다시 보낼 수 있어요."
+        return text
 
     async def news_command(self, ctx, raw):
         guild, actor = ctx.guild, ctx.author
@@ -339,34 +436,36 @@ class CommunityAI:
             return
         cfg = self.config.guilds.get(guild.id)
         if args == ["상태"] and not (cfg and cfg.news and self.config.news):
-            await reply(ctx, "이 서버의 도리일보는 비활성 상태예요.")
+            await reply(ctx, "이 서버의 도리일보는 꺼져 있어요.")
             return
         cfg = self.channels(guild, "news")
         if args == ["상태"]:
             row = self.store.news(guild.id)
-            labels = {"reserved": "준비 중", "sending": "전송 중", "published": "발행 완료",
-                      "held": "발행 보류", "uncertain": "전송 여부 확인 필요"}
-            status = f"{row['period']} {labels[row['status']]}" if row else "기록 없음"
-            last = self.store.latest_published(guild.id) or "없음"
-            await reply(ctx, f"도리일보 · 원본 {', '.join(f'<#{i}>' for i in cfg.sources)} → 게시 <#{cfg.news}>\n"
-                        f"다음 정기 발행 {next_schedule(now(), self.config):%Y-%m-%d %H:%M} KST\n"
-                        f"마지막 발행호 {last} · 최근 처리 {status}\n"
-                        "봇을 재시작하면 동의와 발행 기록이 초기화돼요. 수동 발행 전 게시 채널을 확인해 주세요.")
+            status = self.issue_status(row) if row else "아직 발행 기록이 없어요."
+            await reply(ctx, f"📰 도리일보 · 공개 대화방 {len(self.news_destinations(guild, actor))}곳\n"
+                        f"다음 발행 {next_schedule(now(), self.config):%Y-%m-%d %H:%M} (한국 시간)\n"
+                        f"{status}\n봇을 재시작하면 동의와 발행 기록이 초기화돼요.")
             return
         if len(args) > 2 or args[0] not in ("미리보기", "발행"):
             raise Unavailable("usage", NEWS_HELP)
         start, _ = month(now(), args[1] if len(args) == 2 else None)
         period = start.strftime("%Y-%m")
-        self.routes(guild, cfg, actor, cfg.news)
-        preview = args[0] == "미리보기"
-        if not preview:
-            row = self.store.news(guild.id, period)
-            if row and row["status"] != "held":
-                raise Unavailable("duplicate", "이미 처리된 호예요. !신문 상태를 확인해 주세요.")
-            if not await confirmation(ctx, f"{period} 도리일보를 지정 채널에 발행할까요? (60초)"):
-                return
-        await self.publish(guild, period, await guild.fetch_member(actor.id), preview)
-        await reply(ctx, "미리보기를 본인 DM으로 보냈어요." if preview else "지정 채널에 발행했어요.")
+        self.routes(guild, cfg, actor, None)
+        if args[0] == "미리보기":
+            await self.publish(guild, period, await guild.fetch_member(actor.id), preview=True)
+            await reply(ctx, "미리보기를 DM으로 보냈어요.")
+            return
+        row = self.store.news(guild.id, period)
+        if row and row["status"] not in ("held", "partial"):
+            raise Unavailable("duplicate", "이미 처리된 호예요. !신문 상태를 확인해 주세요.")
+        destinations = self.news_destinations(guild, actor)
+        if not destinations:
+            raise Unavailable("channel_send", "신문을 올릴 수 있는 공개 대화방이 없어요.")
+        if not await confirmation(ctx, f"{issue_key(period)}를 이 서버의 공개 대화방 {len(destinations)}곳에 "
+                                  "차례로 올릴까요? 이미 올린 곳은 건너뛰어요. (60초)"):
+            return
+        result = await self.publish(guild, period, await guild.fetch_member(actor.id), confirmed=destinations)
+        await reply(ctx, self.issue_status(result))
 
     async def tick(self):
         self.maintenance()

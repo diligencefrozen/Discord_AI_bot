@@ -322,7 +322,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         await admin.handle_admin_action(self.interaction, "admin:channel")
         response = self.interaction.response.send_message.call_args
         self.assertEqual([b.custom_id for b in response.kwargs["view"].children], ["admin:slowmode"])
-        self.assertNotIn("잠금", response.args[0])
+        self.assertNotIn("얼리기", response.args[0])
         self.members[99].guild_permissions.manage_threads = False
         with self.assertRaises(admin.AdminActionError) as caught:
             await self.request("slowmode", target_id=None, value=30)
@@ -403,7 +403,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
         lines = self.service.recent_log_text(100).splitlines()
         self.assertEqual(len(lines), 16)
         self.assertEqual(lines[0], "**📋 관리 기록** · 최근 15건")
-        self.assertIn("채팅 잠금 · <@10> → <#200>", lines[1])
+        self.assertIn("채팅 얼리기 · <@10> → <#200>", lines[1])
         self.assertNotIn("완료", lines[2])
 
     async def test_audit_is_bounded_and_log_delivery_failure_does_not_reexecute(self):
@@ -605,6 +605,7 @@ class AdminServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_current_channel_view_modal_and_execute_cannot_be_moved_to_another_channel(self):
         view = admin.AdminChannelView(self.interaction, self.service)
         self.assertEqual([item.custom_id for item in view.children], ["admin:slowmode", "admin:lock", "admin:unlock"])
+        self.assertEqual([item.label for item in view.children], ["슬로우모드", "채팅 얼리기", "채팅 녹이기"])
         await view.lock(self.interaction)
         modal = self.interaction.response.send_modal.call_args.args[0]
         self.assertEqual(modal.action, "lock")

@@ -1,4 +1,6 @@
 """Discord presentation for monthly issues, member cards and explicit confirmation."""
+from datetime import date
+
 import discord
 
 from community_ai import KST, unsafe
@@ -11,33 +13,57 @@ def plain(value):
 
 
 def issue_key(period):
-    return f"도리일보 · {period}"
+    year, month = period.split("-")
+    return f"도리일보 · {year}년 {int(month)}월호"
 
 
-def newspaper(period, start, end, stats, ai, samples, channels):
-    year, mon = period.split("-")
-    title = f"📰 도리일보 | {year}년 {mon}월호"
-    headline = ai["headline"] if ai else ("조용했던 한 달" if not stats.total else "숫자로 보는 이번 달")
-    embed = discord.Embed(title=title, description=plain(headline), color=0x283B59)
-    lines = [f"적격 메시지 {stats.total:,}개 · 활동일 {len(stats.days)}일"]
-    if len(stats.members) >= 3:
-        lines.append(f"활동 회원 {len(stats.members)}명")
+def newspaper(guild_name, period, stats, ai):
+    """Render one edition per server. Only the local masthead uses its name."""
+    month = int(period[-2:])
+    lines = []
     if stats.days:
-        peak = min(stats.days, key=lambda d: (-stats.days[d], d))
-        lines.append(f"가장 활발했던 날 {peak}")
-    embed.add_field(name="📊 지정 공개 채널 활동", value="\n".join(lines), inline=False)
+        peak = min(stats.days, key=lambda day: (-stats.days[day], day))
+        busiest = date.fromisoformat(peak)
+        weekday = "월화수목금토일"[busiest.weekday()]
+        day = f"{month}월 {busiest.day}일 {weekday}요일"
+        count = stats.days[peak]
+        if len(stats.days) == 1:
+            headline = f"{day}, 대화방에 남은 하루의 기록"
+        elif count > 1:
+            headline = f"{day}, 하루에만 메시지 {count:,}개"
+        else:
+            headline = f"한 줄씩 모인 {month}월의 대화"
+        if len(stats.members) >= 3:
+            lines.append(f"{len(stats.members):,}명이 {len(stats.days)}일 동안 메시지 {stats.total:,}개를 주고받았어요.")
+        else:
+            lines.append(f"대화가 오간 날은 {len(stats.days)}일, 메시지는 모두 {stats.total:,}개였어요.")
+        if ai and len(stats.days) > 1:
+            lines.append(f"가장 북적인 {day}엔 {count:,}개가 오갔어요.")
+        if stats.laughs or stats.questions:
+            details = []
+            if stats.laughs:
+                details.append(f"웃음이 묻어난 글 {stats.laughs:,}개")
+            if stats.questions:
+                details.append(f"물음표가 붙은 글 {stats.questions:,}개")
+            lines.append(" · ".join(details))
+    else:
+        headline = f"{month}월, 잠시 쉬어 간 대화방"
+        lines.append("다음 호의 첫 소식은 어떤 이야기일까요?")
+
+    embed = discord.Embed(title=plain(ai["headline"] if ai else headline), color=0x283B59)
+    embed.set_author(name=f"📰 도리일보  |  {plain(guild_name)[:220]}")
     if ai:
-        stories = [f"**{plain(s['title'])}** — {plain(s['summary'])}" for s in ai["stories"]]
-        if stories:
-            # Individual fields also bound the length after Markdown escaping.
-            for i, story in enumerate(stories, 1):
-                embed.add_field(name=f"이달의 이야기 {i}", value=story, inline=False)
+        for story in ai["stories"]:
+            embed.add_field(name=plain(story["title"]), value=plain(story["summary"]), inline=False)
         if ai["keywords"]:
-            embed.add_field(name="🏷️ 화제의 키워드", value=" · ".join(map(plain, ai["keywords"])), inline=False)
+            embed.add_field(name="이달의 화제", value=" · ".join(map(plain, ai["keywords"])), inline=False)
+    if stats.total:
+        embed.add_field(name="숫자로 본 한 달", value="\n".join(lines), inline=False)
+    else:
+        embed.description = lines[0]
+    if ai:
         embed.add_field(name="✍️ 편집장의 한마디", value=plain(ai["editor_note"]), inline=False)
-    embed.set_footer(text=(f"{start:%Y-%m-%d} 이상 ~ {end:%Y-%m-%d} 미만 KST · 공개 채널 {channels}개 조회 완료\n"
-                           f"AI 입력 표본 {samples}개 · " + ("AI 요약에는 오류가 있을 수 있어요." if ai else "통계 전용 월간호")
-                           + f"\n{issue_key(period)}"))
+    embed.set_footer(text=("도리봇 AI 기자\n" if ai else "") + issue_key(period))
     return embed
 
 

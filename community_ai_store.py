@@ -53,14 +53,14 @@ class Store:
                           key=lambda r: r["updated"], default=None)
             else:
                 row = self._issues.get((guild, period))
-            return row.copy() if row else None
+            return dict(row, messages=row["messages"].copy()) if row else None
 
     def latest_published(self, guild):
         with self._lock:
             return max((period for (gid, period), row in self._issues.items()
                         if gid == guild and row["status"] == "published"), default=None)
 
-    def reserve_news(self, guild, period, channel, now, *, preview, manual):
+    def reserve_news(self, guild, period, destinations, now, *, preview, manual):
         key = guild, period
         with self._lock:
             if preview:
@@ -69,10 +69,11 @@ class Store:
                     return
             else:
                 row = self._issues.get(key)
-                if row is None or (manual and row["status"] == "held"):
-                    self._issues[key] = dict(period=period, channel=channel, status="reserved",
-                                             updated=now, error=None, message=None,
-                                             ai_attempts=row["ai_attempts"] if row else 0)
+                if row is None or (manual and row["status"] in ("held", "partial")):
+                    if row is None:
+                        row = dict(period=period, messages={}, uncertain=frozenset(), ai_attempts=0)
+                        self._issues[key] = row
+                    row.update(destinations=tuple(destinations), status="reserved", updated=now, error=None)
                     return
             raise Unavailable("duplicate", "이미 처리한 호예요. !신문 상태에서 확인해 주세요.")
 
@@ -84,12 +85,21 @@ class Store:
             row["ai_attempts"] = 1
             return True
 
-    def transition(self, guild, period, old, new, now, *, message=None, error=None):
+    def transition(self, guild, period, old, new, now, *, error=None):
         with self._lock:
             row = self._issues.get((guild, period))
             if not row or row["status"] != old:
                 raise Unavailable("state_changed", "발행 상태가 바뀌어 작업을 중단했어요.")
-            row.update(status=new, updated=now, message=message, error=error)
+            row.update(status=new, updated=now, error=error)
+
+    def delivery(self, guild, period, channel, message):
+        """A missing message ID means Discord may have accepted the send."""
+        with self._lock:
+            row = self._issues[guild, period]
+            if message is None:
+                row["uncertain"] = row["uncertain"] | {channel}
+            else:
+                row["messages"][channel] = message
 
     def gate(self, guild, keys, now):
         """Check all cooldowns before reserving either lookup slot."""
