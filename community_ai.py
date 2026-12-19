@@ -287,7 +287,11 @@ def eligible(message):
     return text
 
 
-async def collect(channels, start, end, grants, target, config):
+async def collect(channels, start, end, config, *, target=None, granted_at=None):
+    if target is not None:
+        if granted_at is None:
+            raise Unavailable("consent_denied", "회원 분석은 본인이 동의해야 해요.")
+        start = max(start, datetime.fromtimestamp(granted_at, KST))
     stats, seen, repeated = Stats(), set(), set()
     cap, width = (80, 200) if target is not None else (120, 180)
     scanned = 0
@@ -317,10 +321,6 @@ async def collect(channels, start, end, grants, target, config):
                 if signature in repeated:
                     continue
                 repeated.add(signature)
-                grant = grants.get(uid)
-                authorized = grant is not None and msg.created_at.timestamp() >= grant
-                if target is not None and not authorized:
-                    continue
                 stats.total += 1
                 stats.length += len(text)
                 stats.questions += "?" in text or "？" in text
@@ -328,8 +328,8 @@ async def collect(channels, start, end, grants, target, config):
                 stats.days[day] += 1
                 stats.hours[msg.created_at.astimezone(KST).hour // 6] += 1
                 stats.members.add(uid)
-                if authorized and not (msg.reference or msg.mentions or msg.role_mentions
-                                       or msg.channel_mentions or msg.message_snapshots):
+                if not (msg.reference or msg.mentions or msg.role_mentions
+                        or msg.channel_mentions or msg.message_snapshots):
                     safe = excerpt(text, width)
                     if safe:
                         stats.sample(Sample(channel.id, msg.id, uid, day, digest(msg.content), safe), cap)

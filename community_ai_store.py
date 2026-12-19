@@ -14,28 +14,24 @@ class Unavailable(Exception):
 class Store:
     def __init__(self):
         self._lock = Lock()
-        self._consents = {}
+        self._profile_grants = {}
         self._activation = {}
         self._issues = {}
         self._previews = set()
         self._usage = {}
         self._posts = {}
 
-    def consents(self, guild, scope, target=None):
+    def profile_grant(self, guild, member):
         with self._lock:
-            grants = self._consents.get((guild, scope), {})
-            if target is None:
-                return grants.copy()
-            return {target: grants[target]} if target in grants else {}
+            return self._profile_grants.get((guild, member))
 
-    def consent(self, guild, member, scopes, now, enable):
+    def set_profile_consent(self, guild, member, now, enable):
         with self._lock:
-            for scope in scopes:
-                key = guild, scope
-                if enable:
-                    self._consents.setdefault(key, {}).setdefault(member, now)
-                elif key in self._consents:
-                    self._consents[key].pop(member, None)
+            key = guild, member
+            if enable:
+                self._profile_grants.setdefault(key, now)
+            else:
+                self._profile_grants.pop(key, None)
 
     def activate(self, guild, now):
         with self._lock:
