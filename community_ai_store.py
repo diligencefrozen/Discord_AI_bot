@@ -37,6 +37,10 @@ class Store:
         with self._lock:
             return self._activation.setdefault(guild, now)
 
+    def activated_at(self, guild):
+        with self._lock:
+            return self._activation.get(guild)
+
     def retain(self, now):
         with self._lock:
             self._usage = {k: v for k, v in self._usage.items() if v[0] > now - 120 * 86400}

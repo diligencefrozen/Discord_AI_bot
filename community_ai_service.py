@@ -21,7 +21,7 @@ from community_ai_views import NO_PINGS, confirmation, issue_key, newspaper, pro
 LOG = logging.getLogger(__name__)
 MENTION = re.compile(r"<@!?(\d{1,20})>")
 USAGE = "지정 채널에서 !분석 @회원처럼 실제 회원 한 명을 멘션해 주세요."
-NEWS_HELP = "!신문 상태 · !신문 미리보기 [YYYY-MM] · !신문 발행 [YYYY-MM]"
+NEWS_HELP = "!신문 상태 · !신문 진행 [YYYY-MM] · !신문 미리보기 [YYYY-MM] · !신문 발행 [YYYY-MM]"
 CHANGED = "메시지나 채널 상태가 바뀌어 작업을 중단했어요."
 NEWS_NOTICE = ("도리일보는 별도 동의 없이 지정된 공개 대화방에서 오간 대화를 기사로 써요. "
                "개인정보를 가린 대화 일부를 Google Gemini에 보내요.")
@@ -29,6 +29,18 @@ NEWS_NOTICE = ("도리일보는 별도 동의 없이 지정된 공개 대화방�
 
 def now():
     return datetime.now(KST)
+
+
+def news_sample_shortfall(samples):
+    if len(samples) < 10:
+        return f"기사에 쓸 대화가 {10 - len(samples)}개 더 필요해요."
+    if max(Counter(s.author for s in samples).values()) > len(samples) * 0.8:
+        return "한 회원의 대화가 표본의 80%를 넘어요."
+    return None
+
+
+def news_counts(stats, samples):
+    return f"집계한 메시지 {stats.total:,}개 · 활동일 {len(stats.days)}일 · 기사 표본 {len(samples)}개"
 
 
 def failure(error):
@@ -55,6 +67,9 @@ class Job:
     channels: set
     key: tuple
     invalid: bool = False
+    preview: bool = False
+    stage: str = ""
+    details: str = ""
 
     def check(self):
         if self.invalid:
@@ -117,8 +132,10 @@ class CommunityAI:
         if verify:
             by_id = {channel.id: channel for channel in sources}
             async with asyncio.timeout(self.config.history_timeout), self.history_slots:
-                for sample in samples:
+                for index, sample in enumerate(samples):
                     job.check()
+                    if job.key[0] == "news":
+                        job.stage = f"게재 전 대화 검증 중 ({index}/{len(samples)}개 완료)"
                     current = await by_id[sample.channel].fetch_message(sample.message)
                     if (current.author.id != sample.author or digest(current.content) != sample.revision
                             or current.id != sample.message):
@@ -130,7 +147,7 @@ class CommunityAI:
                 raise Unavailable("invalid_member", USAGE)
         if actor:
             actor = await guild.fetch_member(actor.id)
-            if job.key[0] == "news":
+            if job.key[0] in ("news", "readiness"):
                 self.admin(actor, guild)
         # Repeat after the final await. Discord objects/consents may have changed during verification.
         _, out = self.routes(guild, cfg, actor, dest)
@@ -302,27 +319,34 @@ class CommunityAI:
                         return message.id
         return None
 
-    async def prepare_issue(self, job, guild, cfg, actor, period, preview):
+    async def prepare_issue(self, job, guild, cfg, actor, period):
         start, end = month(now(), period)
         channels, _ = self.routes(guild, cfg, actor, None)
+        job.stage = "대화 집계 중"
         stats = await self.history(channels, start, end)
         encoded, samples = payload(stats, period, False)
+        job.stage = "기사 작성 조건 확인 중"
+        job.details = news_counts(stats, samples)
         await self.validate(job, guild, cfg, actor, None, samples, verify=False)
         ai, used = None, []
-        voices = Counter(s.author for s in samples)
-        if len(samples) >= 10 and max(voices.values()) <= len(samples) * 0.8:
+        if not news_sample_shortfall(samples):
             self.idle_ai()
-            if preview or self.store.use_news_ai(guild.id, period):
+            if job.preview or self.store.use_news_ai(guild.id, period):
                 used = samples
+                job.stage = "AI 기사 작성 중"
                 ai = await self.summary(encoded, False, actor)
+        job.stage = "게재 전 확인 중"
+        edition = "AI 기사" if ai else ("통계판" if stats.total else "조용한 달")
+        job.details += f" · {edition}"
         await self.validate(job, guild, cfg, actor, None, used, verify=True)
         return newspaper(guild.name, period, stats, ai), bool(ai)
 
     async def pending_channels(self, job, guild, actor, period):
         row = self.store.news(guild.id, period)
         pending = []
-        for cid in row["destinations"]:
+        for index, cid in enumerate(row["destinations"]):
             job.check()
+            job.stage = f"기존 게시물 확인 중 ({index}/{len(row['destinations'])}곳 완료)"
             if cid in row["messages"] or cid in row["uncertain"]:
                 continue
             try:
@@ -366,6 +390,7 @@ class CommunityAI:
         if actor:
             self.admin(actor, guild)
         with self.job(guild, cfg, None, ("news", period)) as job:
+            job.preview = preview
             async with self.news_lock:
                 job.check()
                 destinations = () if preview else self.news_destinations(guild, actor)
@@ -374,7 +399,8 @@ class CommunityAI:
                 self.store.reserve_news(guild.id, period, destinations, now().timestamp(),
                                         preview=preview, manual=actor is not None)
                 if preview:
-                    embed, _ = await self.prepare_issue(job, guild, cfg, actor, period, True)
+                    embed, _ = await self.prepare_issue(job, guild, cfg, actor, period)
+                    job.stage = "미리보기 DM 전송 중"
                     sent = await actor.send(embed=embed, allowed_mentions=NO_PINGS)
                     if job.invalid:
                         await sent.delete()
@@ -387,7 +413,7 @@ class CommunityAI:
                         raise Unavailable("channel_send", "신문을 올릴 수 있는 공개 대화방이 없어요.")
                     pending = await self.pending_channels(job, guild, actor, period)
                     if pending:
-                        embed, has_ai = await self.prepare_issue(job, guild, cfg, actor, period, False)
+                        embed, has_ai = await self.prepare_issue(job, guild, cfg, actor, period)
                         self.store.transition(guild.id, period, state, "sending", now().timestamp())
                         state = "sending"
                         await self.send_issue(job, guild, cfg, actor, period, pending, embed)
@@ -430,6 +456,99 @@ class CommunityAI:
             text += f"\n미발행분은 !신문 발행 {row['period']} 명령으로 다시 보낼 수 있어요."
         return text
 
+    def active_news(self, gid, period=None):
+        jobs = [j for j in self.jobs if j.guild == gid and j.key[0] == "news"
+                and (period is None or j.key[1] == period)]
+        # Only one job can hold news_lock. Show it ahead of queued issues.
+        lines = []
+        for job in sorted(jobs, key=lambda j: (not j.stage, j.key[1]))[:5]:
+            title = issue_key(job.key[1]) + (" 미리보기" if job.preview else "")
+            row = None if job.preview else self.store.news(gid, job.key[1])
+            if job.invalid:
+                lines.append(f"{title} · 변경 감지로 중단 중")
+            elif row and row["status"] == "sending":
+                lines.append(self.issue_status(row))
+            else:
+                lines.append(f"{title} · {job.stage or '작업 순서 대기 중'}")
+            if job.details:
+                lines.append(job.details)
+        if len(jobs) > 5:
+            lines.append(f"그 외 {len(jobs) - 5}건 대기 중")
+        return "\n".join(lines)
+
+    async def news_readiness(self, ctx, cfg, at, period):
+        guild, actor = ctx.guild, ctx.author
+        if period == at.strftime("%Y-%m"):
+            start, end = month(at)[1], at
+        else:
+            try:
+                start, end = month(at, period)
+            except Unavailable:
+                raise Unavailable("invalid_month", "이번 달이나 이전 달을 YYYY-MM 형식으로 입력해 주세요.") from None
+        row = self.store.news(guild.id, period)
+        if row and row["status"] not in ("held", "partial"):
+            return self.issue_status(row)
+
+        channels, _ = self.routes(guild, cfg, actor, None)
+        if not self.news_destinations(guild, actor):
+            raise Unavailable("channel_send", "신문을 올릴 수 있는 공개 대화방이 없어요.")
+        # A read-only check must never reserve the issue or block its scheduled publication.
+        with self.job(guild, cfg, None, ("readiness",)) as job:
+            async with ctx.typing():
+                stats = await self.history(channels, start, end)
+                _, samples = payload(stats, period, False)
+                await self.validate(job, guild, cfg, actor, None, samples, verify=False)
+        live = self.active_news(guild.id, period)
+        if live:
+            return live
+        row = self.store.news(guild.id, period)
+        if row and row["status"] not in ("held", "partial"):
+            return self.issue_status(row)
+        reason = news_sample_shortfall(samples)
+        if not stats.total:
+            outlook = "집계할 대화가 없어 ‘조용한 달’로 발행할 수 있어요."
+        elif row and row["ai_attempts"]:
+            outlook = "이미 AI 작성을 시도해 재발행 시 통계판을 보내요."
+        elif reason:
+            outlook = f"지금은 통계판을 만들 수 있어요. {reason}"
+        else:
+            outlook = "AI 기사 작성 조건을 충족했어요. AI 작성에 실패하면 통계판을 보내요."
+        return (f"{issue_key(period)} · {at:%m/%d %H:%M} 기준 (한국 시간)\n"
+                f"{news_counts(stats, samples)}\n{outlook}\n실제 발행 때 대화를 다시 집계해요.")
+
+    def news_schedule(self, gid, at):
+        previous = month(at)[0].strftime("%Y-%m")
+        due = next_schedule(at, self.config, activated=self.store.activated_at(gid),
+                            processed=self.store.news(gid, previous) is not None)
+        return month(due)[0].strftime("%Y-%m"), due
+
+    async def news_status(self, ctx, cfg, args):
+        gid, at = ctx.guild.id, now()
+        upcoming, due = self.news_schedule(gid, at)
+        period = args[1] if len(args) == 2 else None
+        live = self.active_news(gid, period)
+        if live:
+            status = live
+        elif args[0] == "진행":
+            status = await self.news_readiness(ctx, cfg, at, period or upcoming)
+            # Publication can start or finish while the read-only check is scanning.
+            at = now()
+            upcoming, due = self.news_schedule(gid, at)
+        else:
+            row = self.store.news(gid)
+            status = self.issue_status(row) if row else ""
+        schedule = "정기 발행 순서 대기 중" if due <= at else "정기 발행 예정"
+        destinations = len(self.news_destinations(ctx.guild, ctx.author))
+        lines = [status] if status else []
+        title = "" if status.startswith(issue_key(upcoming)) else f"{issue_key(upcoming)} · "
+        lines.append(f"{title}{schedule} {due:%Y-%m-%d %H:%M} (한국 시간)")
+        lines.append(f"집계할 대화방 {len(cfg.sources)}곳 · 발행 가능한 공개 대화방 {destinations}곳")
+        if args[0] == "상태":
+            if not live:
+                lines.append("정기 발행 시각부터 대화를 집계해요. `!신문 진행`으로 지금 미리 확인할 수 있어요.")
+            lines.extend([NEWS_NOTICE, "봇을 재시작하면 발행 기록이 초기화돼요."])
+        await reply(ctx, "📰 " + "\n".join(lines))
+
     async def news_command(self, ctx, raw):
         guild, actor = ctx.guild, ctx.author
         self.admin(actor, guild)
@@ -438,16 +557,13 @@ class CommunityAI:
             await reply(ctx, NEWS_HELP)
             return
         cfg = self.config.guilds.get(guild.id)
-        if args == ["상태"] and not (cfg and cfg.news and self.config.news):
+        query = args == ["상태"] or (args[0] == "진행" and len(args) <= 2)
+        if query and not (cfg and cfg.news and self.config.news):
             await reply(ctx, "이 서버의 도리일보는 꺼져 있어요.")
             return
         cfg = self.channels(guild, "news")
-        if args == ["상태"]:
-            row = self.store.news(guild.id)
-            status = self.issue_status(row) if row else "아직 발행 기록이 없어요."
-            await reply(ctx, f"📰 도리일보 · 공개 대화방 {len(self.news_destinations(guild, actor))}곳\n"
-                        f"다음 발행 {next_schedule(now(), self.config):%Y-%m-%d %H:%M} (한국 시간)\n"
-                        f"{status}\n{NEWS_NOTICE}\n봇을 재시작하면 발행 기록이 초기화돼요.")
+        if query:
+            await self.news_status(ctx, cfg, args)
             return
         if len(args) > 2 or args[0] not in ("미리보기", "발행"):
             raise Unavailable("usage", NEWS_HELP)
