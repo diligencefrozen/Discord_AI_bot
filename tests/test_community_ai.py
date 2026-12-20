@@ -374,6 +374,147 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_not_awaited()
         self.assertEqual(self.channels[12].send.await_count, 2)
 
+    async def test_upcoming_issue_check_uses_month_to_date_without_reserving_or_generating(self):
+        self.chat(10, news=True)
+        at = START + timedelta(days=15)
+        self.messages.append(NS(id=77, author=self.user, created_at=at))
+        with patch("community_ai_service.now", return_value=at):
+            await self.service.news_command(self.ctx, "상태")
+            self.channels[11].history.assert_not_called()
+            self.assertIn("!신문 진행", self.ctx.reply.await_args.args[0])
+            await self.service.news_command(self.ctx, "진행")
+            text = self.ctx.reply.await_args.args[0]
+            for value in ("2026년 12월호", "2027-01-01 09:00", "메시지 10개", "활동일 2일",
+                          "기사 표본 10개", "AI 기사 작성 조건을 충족"):
+                self.assertIn(value, text)
+            for value in (TEXTS[0], self.user.display_name, NEWS["headline"]):
+                self.assertNotIn(value, text)
+            for action in ("미리보기", "발행"):
+                with self.assertRaises(Unavailable):
+                    await self.service.news_command(self.ctx, action + " 2026-12")
+        self.messages.pop()
+        self.assertIsNone(self.store.news(1))
+        self.assertIsNone(self.store.activated_at(1))
+        self.assertFalse(self.service.jobs)
+        self.generate.assert_not_awaited()
+        self.owner.send.assert_not_awaited()
+        for channel in self.channels.values():
+            channel.send.assert_not_awaited()
+        await self.service.news_command(self.ctx, "미리보기 2026-12")
+        self.owner.send.assert_awaited_once()
+
+    async def test_readiness_uses_the_publication_sample_rules_and_limits(self):
+        async def check():
+            await self.service.news_command(self.ctx, "진행 2026-12")
+            return self.ctx.reply.await_args.args[0]
+
+        self.assertIn("조용한 달", await check())
+        self.chat(10)
+        self.assertIn("80%", await check())
+        self.messages[0].author = self.messages[1].author = self.owner
+        self.assertIn("조건을 충족", await check())
+        self.messages[0].content = self.messages[1].content
+        self.assertIn("1개 더 필요", await check())
+        self.service.config = replace(self.config, per_channel=1)
+        with self.assertRaisesRegex(Unavailable, "조회 상한"):
+            await check()
+        self.assertFalse(self.service.jobs)
+        self.assertIsNone(self.store.news(1))
+        self.generate.assert_not_awaited()
+
+    async def test_readiness_is_admin_only_and_respects_source_permissions(self):
+        with patch.dict("os.environ", {"SPECIAL_ADMIN_USER_ID":"","SPECIAL_ADMIN_USER_IDS":""}):
+            self.ctx.author = self.user
+            with self.assertRaises(Unavailable):
+                await self.service.news_command(self.ctx, "진행")
+            self.ctx.author = self.owner
+            with self.assertRaises(Unavailable):
+                await self.service.news_command(self.ctx, "진행 2027-02")
+            self.channels[11].name = "운영진"
+            with self.assertRaises(Unavailable):
+                await self.service.news_command(self.ctx, "진행")
+        self.channels[11].history.assert_not_called()
+        self.service.config = replace(self.config, news=False)
+        await self.service.news_command(self.ctx, "진행")
+        self.assertIn("꺼져", self.ctx.reply.await_args.args[0])
+
+    async def test_status_tracks_first_day_wait_and_restart_without_activating(self):
+        at = NOW + timedelta(minutes=5)
+        with patch("community_ai_service.now", return_value=at):
+            await self.service.news_command(self.ctx, "상태")
+            self.assertIn("2027-02-01", self.ctx.reply.await_args.args[0])
+            self.store.activate(1, START.timestamp())
+            await self.service.news_command(self.ctx, "상태")
+            self.assertIn("정기 발행 순서 대기 중", self.ctx.reply.await_args.args[0])
+            self.assertIn("2026년 12월호", self.ctx.reply.await_args.args[0])
+            await self.service.tick()
+            await self.service.news_command(self.ctx, "상태")
+            self.assertIn("2027-02-01", self.ctx.reply.await_args.args[0])
+            self.assertIn("발행 완료", self.ctx.reply.await_args.args[0])
+
+    async def test_readiness_does_not_block_a_scheduled_issue_or_report_stale_results(self):
+        self.store.activate(1, START.timestamp())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def history(**kwargs):
+            if "after" in kwargs and not entered.is_set():
+                entered.set()
+                await release.wait()
+            for msg in self.messages:
+                yield msg
+
+        self.channels[11].history.side_effect = history
+        check = asyncio.create_task(self.service.news_command(self.ctx, "진행"))
+        await asyncio.wait_for(entered.wait(), 2)
+        try:
+            await asyncio.wait_for(self.service.tick(), 2)
+            self.channels[12].send.assert_awaited_once()
+        finally:
+            release.set()
+            await check
+        text = self.ctx.reply.await_args.args[0]
+        self.assertIn("발행 완료", text)
+        self.assertIn("2027-02-01", text)
+        self.assertNotIn("조용한 달", text)
+
+    async def test_live_stages_follow_discord_calls_without_rescanning(self):
+        self.chat(10, news=True)
+        observed = []
+
+        async def observe():
+            await self.service.news_command(self.ctx, "진행")
+            observed.append(self.ctx.reply.await_args.args[0])
+
+        async def history(**kwargs):
+            await observe()
+            if "after" in kwargs:
+                for msg in self.messages:
+                    yield msg
+
+        async def verify(mid):
+            await observe()
+            return next(m for m in self.messages if m.id == mid)
+
+        async def send(**kwargs):
+            await observe()
+            return NS(id=801)
+
+        self.channels[11].history.side_effect = history
+        self.channels[11].fetch_message.side_effect = verify
+        self.channels[12].send.side_effect = send
+        self.generate.return_value = json.dumps(NEWS)
+        await self.service.publish(self.guild, "2026-12")
+        self.assertIn("기존 게시물 확인 중", observed[0])
+        self.assertIn("대화 집계 중", observed[1])
+        self.assertIn("게재 전 대화 검증 중 (0/10개 완료)", observed[2])
+        self.assertIn("9/10개 완료", observed[-2])
+        self.assertIn("배달 중 · 1/3곳", observed[-1])
+        self.assertEqual(self.channels[11].history.call_count, 2)
+        self.generate.assert_awaited_once()
+        await self.service.news_command(self.ctx, "진행 2026-12")
+        self.assertIn("발행 완료", self.ctx.reply.await_args.args[0])
+        self.assertEqual(self.channels[11].history.call_count, 2)
+
     async def test_preview_private_once_then_manual_publication(self):
         self.chat(10, news=True)
         self.generate.return_value = json.dumps(NEWS)
@@ -662,6 +803,10 @@ class CommunityTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.service.tick())
         await asyncio.wait_for(entered.wait(), 2)
         try:
+            await self.service.news_command(self.ctx, "상태")
+            self.assertIn("AI 기사 작성 중", self.ctx.reply.await_args.args[0])
+            self.assertIn("기사 표본 10개", self.ctx.reply.await_args.args[0])
+            self.assertFalse(self.service.active_news(2))
             with self.assertRaises(Unavailable):
                 await self.service.publish(self.guild,"2026-12", self.owner)
             self.assertIsNone(self.generate.await_args.kwargs["requester_id"])

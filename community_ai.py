@@ -157,10 +157,12 @@ def scheduled(now, activated, config):
     return activated <= due.timestamp() <= now.timestamp() and now.astimezone(KST).day <= config.catchup
 
 
-def next_schedule(now, config):
+def next_schedule(now, config, *, activated=None, processed=False):
     _, start = month(now)
     due = start.replace(hour=config.hour)
-    return due if now <= due else (due + timedelta(days=32)).replace(day=1)
+    if not processed and (now <= due or (activated is not None and scheduled(now, activated, config))):
+        return due
+    return (due + timedelta(days=32)).replace(day=1)
 
 
 SPECIAL_CHANNEL = re.compile(r"관리|운영|검열|삭제|신고|로그|모더|admin|report|audit|staff|moderation|log(?:s|$)", re.I)
