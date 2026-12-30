@@ -22,7 +22,7 @@ import inspect
 from collections import defaultdict, deque, Counter
 from pathlib import Path
 from typing import Dict, Set, Tuple
-from pubg_gallery import GALLERY_URL, GalleryPost, crawl_pubg_mobile_gallery
+from game_gallery import GALLERIES, register_gallery_command
 from deletion_audit import DeletionAuditService
 from edit_moderation import EditModerationService, evaluate_policy
 from slash_visibility import SlashVisibilityAudit, slash_sync_mode
@@ -3886,72 +3886,11 @@ async def ask(ctx: commands.Context, *, prompt: Optional[str] = None):
         logging.warning("Prefix question error delivery failed")
 
 # ────────────────────────────────────────────────────────────────────────────
-# 배틀그라운드 모바일 갤러리 크롤링 - 인기글 TOP 10
+# 게임 갤러리 인기글 TOP 10
 # ────────────────────────────────────────────────────────────────────────────
 
-def format_pubg_gallery_embed(posts: List[GalleryPost]) -> discord.Embed:
-    # URL 기준 중복 제거 (같은 게시물이 여러 번 수집된 경우)
-    unique_posts = {}
-    for post in posts:
-        if post.url not in unique_posts or post.score > unique_posts[post.url].score:
-            unique_posts[post.url] = post
-    
-    # 점수 기준 정렬 및 상위 10개 추출
-    top_posts = sorted(unique_posts.values(), key=lambda p: p.score, reverse=True)[:10]
-
-    # 임베드 생성
-    embed = discord.Embed(
-        title="🎮 배틀그라운드 모바일 갤러리 - 인기글 TOP 10",
-        description="**조회수 + 추천수 기반 실시간 랭킹**",
-        color=0xFF6B00,  # PUBG 오렌지 컬러
-        timestamp=datetime.datetime.now(seoul_tz),
-        url=GALLERY_URL
-    )
-
-    # 메달 이모지
-    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
-
-    for idx, post in enumerate(top_posts):
-        medal = medals[idx] if idx < len(medals) else f"{idx+1}."
-    
-        # 제목 길이 제한 (60자)
-        display_title = post.title[:60] + "..." if len(post.title) > 60 else post.title
-    
-        # 필드 추가
-        field_name = f"{medal} {display_title}"
-        user_id = f" `({post.uid})`" if post.uid else ""
-        field_value = (
-            f"👤 **{post.author}**{user_id}\n"
-            f"👁️ {post.views:,} | 👍 {post.recommends} | 🔥 점수: {post.score:.1f}\n"
-            f"📅 {post.date}\n"
-            f"[게시글 보기]({post.url})"
-        )
-    
-        embed.add_field(name=field_name, value=field_value, inline=False)
-
-    # 푸터
-    embed.set_footer(
-        text="💡 tbBOT3rd X Dcinside",
-        icon_url="https://i.imgur.com/d1Ef9W8.jpeg"
-    )
-
-    # 썸네일 (PUBG Mobile 로고)
-    embed.set_thumbnail(url="https://i.imgur.com/kJDrG0s.png")
-
-    return embed
-
-@bot.command(name="모배갤", aliases=["모배", "pubgm", "배그모바일"])
-async def pubg_mobile_gallery(ctx):
-    loading_msg = await ctx.reply("🔍 배틀그라운드 모바일 갤러리를 분석하는 중이에요... 잠시만 기다려주세요!")
-    try:
-        posts = await crawl_pubg_mobile_gallery(max_pages=3)
-        if posts:
-            await loading_msg.edit(content=None, embed=format_pubg_gallery_embed(posts))
-            logging.info("모배갤 명령어 실행: %s - %s개 게시글 분석 완료", ctx.author, len(posts))
-            return
-    except Exception:
-        logging.exception("모배갤 명령어 오류")
-    await loading_msg.edit(content=f"⚠️ 지금은 인기글을 불러올 수 없어요. [모배갤 바로가기]({GALLERY_URL})")
+for gallery in GALLERIES:
+    register_gallery_command(bot, gallery)
 
 # ────────── 버튼/슬래시 서비스 어댑터 ──────────
 _slash_registration_state = SlashCommandRegistrationState()
@@ -4353,7 +4292,7 @@ async def on_ready():
         "!xphelp 로 경험치 시스템 확인",
         "!trending 으로 실시간 키워드 통계 보기",
         "!ach 로 업적 달성 현황 확인",
-        "!모배갤 로 모배 정보 확인"
+        "인기글 보기 🎮 !모배 !옵치 !탈콥 !배그 !gta !마크"
         
     ])
 
